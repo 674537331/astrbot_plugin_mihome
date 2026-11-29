@@ -2,7 +2,7 @@
 
 基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 框架开发的米家智能家居云端控制插件，支持聊天指令、场景与 LLM Tool。
 
-当前版本：**v8.1.4**（2026-10-26）。本次修复插件日志规范与上游敏感日志输出；近期的插座适配、只读状态兼容及扫码登录修复详见 [更新日志](CHANGELOG.md)。
+当前版本为 **v8.1.5**（2026-11-29）。本次修复通过 OpenAI 兼容接口接入 Gemini 时，米家动作工具的参数声明触发 HTTP 400 的问题。详见 [更新日志](CHANGELOG.md)。
 
 <div align="center">
 

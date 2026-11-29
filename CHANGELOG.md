@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## [v8.1.5] - 2026-11-29
+
+### 修复
+
+- 为 `call_mihome_action` 的 `params` 声明字符串元素类型，使 AstrBot 向 Gemini 发送的工具声明包含 `items`，修复部分 OpenAI 兼容接入的 HTTP 400 错误。详见 [Issue #23](https://github.com/674537331/astrbot_plugin_mihome/issues/23)。
+
 ## [v8.1.4] - 2026-10-26
 
 ### 修复
