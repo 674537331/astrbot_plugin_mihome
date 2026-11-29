@@ -107,7 +107,7 @@ READONLY_ALLOWED_CATEGORIES = {
 }
 
 
-@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.1.4")
+@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.1.5")
 class MiHomeControlPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -1495,7 +1495,7 @@ class MiHomeControlPlugin(Star):
         Args:
             device_alias(string): 管理员已加入控制白名单的精确设备别名
             action(string): inspect_mihome_device 返回的动作 key 或中文名称
-            params(array): 可选动作参数数组；无参动作请留空
+            params(array[string]): 可选动作参数数组。无参动作请留空。
         """
         return await self.control_tools.call_action(
             event,

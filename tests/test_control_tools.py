@@ -2069,7 +2069,7 @@ class AstrBotToolSchemaTests(unittest.TestCase):
             "operations(array[object])",
             docs["control_mihome_device_tool"],
         )
-        self.assertIn("params(array)", docs["call_mihome_action_tool"])
+        self.assertIn("params(array[string])", docs["call_mihome_action_tool"])
         self.assertNotIn("JSON 字符串", docs["control_mihome_device_tool"])
 
 
