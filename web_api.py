@@ -277,11 +277,15 @@ def _safe_handler(
                 {"ok": False, "error": exc.message},
                 status_code=exc.status_code,
             )
-        except MiHomeAuthError:
+        except MiHomeAuthError as exc:
+            message = {
+                "session_changed": "米家登录会话已变更，请刷新页面后重试。",
+                "login_required": "请先扫码登录米家。",
+            }.get(str(exc), "米家登录已失效，请重新扫码登录。")
             return json_response(
                 {
                     "ok": False,
-                    "error": "米家登录已失效，请重新扫码登录。",
+                    "error": message,
                 },
                 status_code=401,
             )
@@ -585,9 +589,11 @@ class MiHomeWebAPI:
         normalized: dict[str, str] = {}
         for raw_key, raw_value in parsed.items():
             key_text = str(raw_key).strip()
-            if not key_text:
+            if not key_text or raw_value is None:
                 continue
-            normalized[key_text] = str(raw_value).strip()
+            value_text = str(raw_value).strip()
+            if key != "device_map" or value_text:
+                normalized[key_text] = value_text
         return normalized, ""
 
     def _mapping_snapshot(
@@ -602,9 +608,6 @@ class MiHomeWebAPI:
         self,
         state: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
-        if self._device_snapshot:
-            return self._build_device_rows(self._device_snapshot, state)
-
         if state is None:
             state = self._data_manager.load_state()
         did_to_name = state.get("did_to_name", {})
@@ -614,19 +617,21 @@ class MiHomeWebAPI:
         if not isinstance(did_to_model, dict):
             did_to_model = {}
 
-        cached = []
+        observed = {
+            str(item["did"]).strip(): item for item in self._device_snapshot if item.get("did")
+        }
         all_dids = dict.fromkeys(
             [str(key) for key in did_to_name] + [str(key) for key in did_to_model]
         )
-        for did in all_dids:
-            cached.append(
-                {
-                    "did": did,
-                    "name": did_to_name.get(did, "未知设备"),
-                    "model": did_to_model.get(did, ""),
-                    "isOnline": None,
-                }
-            )
+        cached = [
+            {
+                **observed.get(did, {}),
+                "did": did,
+                "name": did_to_name.get(did, "未知设备"),
+                "model": did_to_model.get(did, ""),
+            }
+            for did in all_dids
+        ]
         return self._build_device_rows(cached, state)
 
     def _build_device_rows(
@@ -1133,21 +1138,29 @@ class MiHomeWebAPI:
             }
         )
 
-    async def sync_devices(self):
-        await self._read_json_body()
-        self._ensure_operation_available()
+    async def refresh_device_snapshot(self) -> list[dict[str, Any]]:
         async with self._operation_lock:
             devices = await self._client.get_devices()
             self._device_snapshot = self._compact_device_snapshot(devices)
             self._device_snapshot_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            rows = self._build_device_rows(self._device_snapshot)
+        return devices
+
+    async def sync_devices(self):
+        await self._read_json_body()
+        self._ensure_operation_available()
+        devices = await self.refresh_device_snapshot()
+        state = self._data_manager.load_state()
+        rows = self._cached_device_rows(state)
+        message = f"已同步 {len(devices)} 台设备。"
+        if state.get("last_shared_error"):
+            message += " 共享列表同步失败，仍显示上次保存的设备。"
         return json_response(
             {
                 "ok": True,
                 "devices": rows,
                 "synced_at": self._device_snapshot_at,
                 "revision": self._config_revision(_MAPPING_REVISION_KEYS),
-                "message": f"已同步 {len(rows)} 台设备。",
+                "message": message,
             }
         )
 
@@ -1443,11 +1456,11 @@ class MiHomeWebAPI:
         if alias != alias.strip():
             raise WebAPIError("alias 首尾不能包含空格。")
 
-        device_map, _categories, parse_errors = self._mapping_snapshot()
-        if parse_errors:
-            raise WebAPIError("设备映射配置无效，请先修复配置。", 409)
-        if alias not in device_map:
-            raise WebAPIError("只能读取 device_map 中已配置的精确别名。", 404)
+        expected_did = request.query.get("did")
+        if expected_did is not None and (
+            not isinstance(expected_did, str) or not _DID_PATTERN.fullmatch(expected_did)
+        ):
+            raise WebAPIError("设备标识无效，请刷新设备列表。")
 
         renderer = getattr(
             self.plugin,
@@ -1457,7 +1470,14 @@ class MiHomeWebAPI:
         if not callable(renderer):
             raise WebAPIError("当前插件版本不支持只读设备状态。", 501)
         async with self._operation_lock:
-            text = await renderer(alias)
+            device_map, _categories, parse_errors = self._mapping_snapshot()
+            if parse_errors:
+                raise WebAPIError("设备映射配置无效，请先修复配置。", 409)
+            if alias not in device_map:
+                raise WebAPIError("只能读取 device_map 中已配置的精确别名。", 404)
+            if expected_did is not None and device_map[alias] != expected_did:
+                raise WebAPIError("设备别名已重新绑定，请刷新设备列表。", 409)
+            text = await renderer(alias, for_webui=True)
         return json_response(
             {
                 "ok": True,
@@ -1494,8 +1514,13 @@ class MiHomeWebAPI:
             except MiHomeControlError as exc:
                 if str(exc) == "camera_stream_unsupported_model":
                     raise WebAPIError("当前型号尚未适配 HLS 取流。", 422) from exc
+                if str(exc) == "camera_stream_schema_mismatch":
+                    raise WebAPIError("摄像头的取流动作规格不匹配，未下发指令。", 422) from exc
                 if str(exc) == "camera_stream_invalid_url":
-                    raise WebAPIError("米家云端未返回有效的 HLS 地址。", 502) from exc
+                    raise WebAPIError(
+                        "米家云端已确认启动取流，但未返回有效的 HLS 地址。摄像头可能仍在取流，请尝试停止取流。",
+                        502,
+                    ) from exc
                 raise WebAPIError("米家云端未确认取流操作，请检查设备状态。", 502) from exc
         return _sensitive_json_response({"ok": True, "url": url} if start else {"ok": True})
 
@@ -1944,9 +1969,11 @@ class MiHomeWebAPI:
 
         return checks
 
-    async def get_diagnostics(self):
+    async def get_diagnostics(self, *, include_cached_errors: bool = True):
         login = await self._client.get_login_status()
         checks = self._diagnostic_checks(login)
+        if not include_cached_errors:
+            checks = [check for check in checks if check["code"] != "recent_errors"]
         return json_response(
             {
                 "ok": True,
@@ -1970,5 +1997,8 @@ class MiHomeWebAPI:
         unsupported = set(data) - {"include_cached_errors"}
         if unsupported:
             raise WebAPIError("诊断接口包含不支持的参数。")
+        include_cached_errors = data.get("include_cached_errors", True)
+        if not isinstance(include_cached_errors, bool):
+            raise WebAPIError("include_cached_errors 必须是布尔值。")
         # 诊断只检查登录状态和本地缓存，不借机调用设备/场景控制接口。
-        return await self.get_diagnostics()
+        return await self.get_diagnostics(include_cached_errors=include_cached_errors)

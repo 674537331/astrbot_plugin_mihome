@@ -12,6 +12,7 @@ import subprocess
 import tempfile
 import time
 from collections import OrderedDict
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, Callable, Awaitable, Union, Any, Optional, List
@@ -390,6 +391,8 @@ class MiHomeClient:
         """停止本轮 worker；确认退出后再回滚本轮新建的凭证。"""
 
         async with self._api_lock:
+            if generation != self._login_generation:
+                return True, True
             stopped = (
                 True
                 if process is None
@@ -409,6 +412,27 @@ class MiHomeClient:
                 )
             return stopped, cleanup_ok
 
+    async def _finish_login_attempt(
+        self, process: Optional[asyncio.subprocess.Process], generation: int,
+    ) -> None:
+        async with self._api_lock:
+            self._finalize_login_generation_locked(process, generation)
+
+    @staticmethod
+    async def _complete_login_step(step: Awaitable[Any]) -> Any:
+        """完成子进程启停和状态清理后再传递取消。"""
+        task = asyncio.ensure_future(step)
+        cancelled = False
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                cancelled = True
+        result = task.result()
+        if cancelled:
+            raise asyncio.CancelledError
+        return result
+
     def _check_idle(self):
         if self._login_status != LOGIN_IDLE:
             raise MiHomeClientError("登录沙盒正在运行中。")
@@ -420,6 +444,17 @@ class MiHomeClient:
             )
         if not self.data_manager.auth_exists():
             raise MiHomeAuthError("login_required")
+
+    @asynccontextmanager
+    async def _api_operation(self):
+        generation = getattr(self, "_login_generation", 0)
+        api = self.api
+        async with self._api_lock:
+            if self.api is not api or getattr(self, "_login_generation", 0) != generation:
+                raise MiHomeAuthError("session_changed")
+            self._check_idle()
+            self._check_api()
+            yield
 
     def _normalize_key(self, key: str) -> str:
         return str(key).strip().lower().replace("-", "_")
@@ -1052,33 +1087,6 @@ class MiHomeClient:
             return ""
         return login_url
 
-    def _redact_login_output(self, text: str) -> str:
-        """隐藏登录输出中的二维码链接和认证参数。"""
-
-        raw = str(text or "")
-        # 登录 URL 可能被子进程拆成多行。只要能从整体缓冲区恢复出它，
-        # 就隐藏整段原始输出，避免任何续行查询参数绕过逐行正则。
-        if (
-            WORKER_QR_PAYLOAD_START in raw
-            or self._extract_qr_url_from_buffer(raw)
-        ):
-            sanitized = "[米家登录输出已隐藏]"
-        else:
-            sanitized = re.sub(
-                r"https://(?:[A-Za-z0-9-]+\.)*account\.xiaomi\.com/"
-                r"(?:longPolling/login|pass/qr/login)\?[^\s]+",
-                "[米家登录链接已隐藏]",
-                raw,
-                flags=re.IGNORECASE,
-            )
-        return re.sub(
-            r"(?i)(ticket|serviceToken|passToken|ssecurity|psecurity|nonce|"
-            r"pass_o|deviceId|userId|token|ua)"
-            r"([\"']?\s*[:=]\s*[\"']?)([^,\s\"'&}]+)",
-            r"\1\2[已隐藏]",
-            sanitized,
-        )
-
     def _clear_pending_login_state(self) -> None:
         self._pending_login_state = None
         self._pending_login_state_baseline = None
@@ -1155,6 +1163,7 @@ class MiHomeClient:
                     "登录进程未能安全停止，请稍后重试登出"
                 )
 
+            self._login_generation = getattr(self, "_login_generation", 0) + 1
             self._login_status = LOGIN_IDLE
             ok = self.data_manager.clear_auth_file()
             if not ok:
@@ -1207,35 +1216,40 @@ class MiHomeClient:
         self,
         qr_callback: Union[Callable[[str], Awaitable[None]], Callable[[str], None]],
     ) -> Dict[str, Any]:
-        if self._login_status != LOGIN_IDLE:
-            return {"status": "in_progress"}
-        if not self.data_manager.auth_storage_is_secure():
-            message = "登录凭证存储路径安全检查失败，请检查数据目录权限"
-            self.data_manager.update_state(last_login_error=message)
-            return {"status": "error", "message": message}
-        auth_existed_before = self.data_manager.auth_exists()
-
-        logger.info(f"[MiHome] 启动登录沙盒进程 -> {self._worker_script}")
-        self._clear_pending_login_state()
-        self._login_generation = getattr(self, "_login_generation", 0) + 1
-        login_generation = self._login_generation
-        self._login_status = LOGIN_RUNNING
+        login_generation = None
+        auth_existed_before = False
         qr_found = False
         full_buffer = ""
         proc: Optional[asyncio.subprocess.Process] = None
 
+        async def start_worker() -> None:
+            nonlocal proc
+            proc = await asyncio.create_subprocess_exec(
+                sys.executable,
+                "-u",
+                self._worker_script,
+                self.data_manager.get_auth_path(),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.STDOUT,
+            )
+            self._login_process = proc
+
         try:
             async with self._api_lock:
-                proc = await asyncio.create_subprocess_exec(
-                    sys.executable,
-                    "-u",
-                    self._worker_script,
-                    self.data_manager.get_auth_path(),
-                    stdout=asyncio.subprocess.PIPE,
-                    stderr=asyncio.subprocess.STDOUT,
-                )
-                self._login_process = proc
-                if proc.stdout is None:
+                if self._login_status != LOGIN_IDLE:
+                    return {"status": "in_progress"}
+                if not self.data_manager.auth_storage_is_secure():
+                    message = "登录凭证存储路径安全检查失败，请检查数据目录权限"
+                    self.data_manager.update_state(last_login_error=message)
+                    return {"status": "error", "message": message}
+                auth_existed_before = self.data_manager.auth_exists()
+                self._clear_pending_login_state()
+                self._login_generation = getattr(self, "_login_generation", 0) + 1
+                login_generation = self._login_generation
+                self._login_status = LOGIN_RUNNING
+                logger.info("[MiHome] 启动登录沙盒进程")
+                await self._complete_login_step(start_worker())
+                if proc is None or proc.stdout is None:
                     raise MiHomeClientError("Stdout 管道损坏")
 
             async def read_stdout():
@@ -1275,6 +1289,8 @@ class MiHomeClient:
                     login_generation,
                     auth_existed_before,
                 )
+                if login_generation != self._login_generation:
+                    return {"status": "error", "message": "本次登录已结束，请重新发起授权。"}
                 if not stopped:
                     msg = "登录进程未能安全停止，请在米家管理中重试登出"
                     self.data_manager.update_state(last_login_error=msg)
@@ -1288,6 +1304,8 @@ class MiHomeClient:
                 return {"status": "timeout" if qr_found else "qrcode_not_found"}
 
             async with self._api_lock:
+                if login_generation != self._login_generation:
+                    return {"status": "error", "message": "本次登录已结束，请重新发起授权。"}
                 if proc.returncode == 0:
                     if not self.data_manager.harden_auth_file():
                         cleanup_ok = self._cleanup_new_login_auth(
@@ -1326,55 +1344,54 @@ class MiHomeClient:
                     cleanup_ok = self._cleanup_new_login_auth(
                         auth_existed_before
                     )
-                    err = self._redact_login_output(
-                        full_buffer[-800:].strip()
-                    )
+                    err = "登录子进程未能完成授权，请重试。[米家登录输出已隐藏]"
                     if not cleanup_ok:
                         err = "登录失败，且临时凭证清理失败，请检查文件权限"
                     logger.error(f"[MiHome] 沙盒异常退出: {err}")
                     self.data_manager.update_state(last_login_error=err)
                     return {"status": "error", "message": err}
         except asyncio.CancelledError:
-            stopped, cleanup_ok = await self._abort_login_attempt(
-                proc,
-                login_generation,
-                auth_existed_before,
-            )
-            if not stopped:
-                self.data_manager.update_state(
-                    last_login_error="登录任务已取消，但登录进程仍在运行",
+            if login_generation is not None:
+                stopped, cleanup_ok = await self._complete_login_step(
+                    self._abort_login_attempt(proc, login_generation, auth_existed_before),
                 )
-            elif not cleanup_ok:
-                self.data_manager.update_state(
-                    last_login_error="登录任务已取消，但临时凭证清理失败",
-                )
+                if login_generation == self._login_generation:
+                    if not stopped:
+                        self.data_manager.update_state(
+                            last_login_error="登录任务已取消，但登录进程仍在运行",
+                        )
+                    elif not cleanup_ok:
+                        self.data_manager.update_state(
+                            last_login_error="登录任务已取消，但临时凭证清理失败",
+                        )
             raise
         except Exception as e:
-            stopped, cleanup_ok = await self._abort_login_attempt(
-                proc,
-                login_generation,
-                auth_existed_before,
-            )
+            stopped, cleanup_ok = True, True
+            if login_generation is not None:
+                stopped, cleanup_ok = await self._complete_login_step(
+                    self._abort_login_attempt(proc, login_generation, auth_existed_before),
+                )
+                if login_generation != self._login_generation:
+                    return {"status": "error", "message": "本次登录已结束，请重新发起授权。"}
             if not stopped:
                 safe_error = "登录失败，且登录进程未能安全停止"
             elif not cleanup_ok:
                 safe_error = "登录失败，且临时凭证清理失败，请检查文件权限"
             else:
-                safe_error = self._redact_login_output(str(e))
+                safe_error = f"登录流程失败: {type(e).__name__}"
             self.data_manager.update_state(last_login_error=safe_error)
             return {"status": "error", "message": safe_error}
         finally:
-            async with self._api_lock:
-                self._finalize_login_generation_locked(
-                    proc,
-                    login_generation,
+            if login_generation is not None:
+                await self._complete_login_step(
+                    self._finish_login_attempt(proc, login_generation),
                 )
 
     async def get_devices(self) -> List[Dict[str, Any]]:
         self._check_idle()
         self._check_api()
         try:
-            async with self._api_lock:
+            async with self._api_operation():
                 self._clear_prepared_device_cache()
                 own = await self._run_sync_call(
                     self._read_device_directory,
@@ -1473,7 +1490,7 @@ class MiHomeClient:
         self._check_api()
 
         async def _fetch_once(timeout_sec: float) -> List[Dict[str, Any]]:
-            async with self._api_lock:
+            async with self._api_operation():
                 scenes = await self._run_sync_call(
                     self.api.get_scenes_list,
                     warn_after=timeout_sec,
@@ -1535,7 +1552,7 @@ class MiHomeClient:
             raise MiHomeSceneError("scene_home_missing")
 
         try:
-            async with self._api_lock:
+            async with self._api_operation():
                 logger.info(
                     f"[MiHome] 执行场景: {scene_name or '未命名场景'}"
                 )
@@ -1562,7 +1579,7 @@ class MiHomeClient:
         self._check_idle()
         self._check_api()
         try:
-            async with self._api_lock:
+            async with self._api_operation():
                 device = await self._run_sync_call(
                     self._prepare_device_sync,
                     did,
@@ -1654,11 +1671,13 @@ class MiHomeClient:
         self,
         did: str,
         readable_keys: Optional[List[str]] = None,
+        *,
+        raise_auth_errors: bool = False,
     ) -> Dict[str, Any]:
         self._check_idle()
         self._check_api()
         try:
-            async with self._api_lock:
+            async with self._api_operation():
                 device = await self._run_sync_call(
                     self._prepare_device_sync,
                     did,
@@ -1801,7 +1820,11 @@ class MiHomeClient:
             return {"__error__": str(exc)}
         except DeviceGetError:
             return {"__error__": "设备拒绝读取状态"}
-        except LoginError:
+        except (LoginError, MiHomeAuthError) as exc:
+            if raise_auth_errors:
+                if isinstance(exc, MiHomeAuthError):
+                    raise
+                raise MiHomeAuthError("login_expired") from exc
             return {"__error__": "鉴权失效"}
         except json.JSONDecodeError:
             return {"__error__": "米家云端没有返回有效数据，请稍后重试"}
@@ -1832,7 +1855,7 @@ class MiHomeClient:
         self._check_idle()
         self._check_api()
         try:
-            async with self._api_lock:
+            async with self._api_operation():
                 logger.info(
                     f"[MiHome] 执行属性控制: {device_name or '未命名设备'}"
                     f" -> property={prop}"
@@ -1870,7 +1893,7 @@ class MiHomeClient:
         self._check_idle()
         self._check_api()
         try:
-            async with self._api_lock:
+            async with self._api_operation():
                 logger.info(
                     f"[MiHome] 执行动作控制: {device_name or '未命名设备'}"
                     f" -> action={action}"
@@ -1906,7 +1929,7 @@ class MiHomeClient:
         self._check_idle()
         self._check_api()
         try:
-            async with self._api_lock:
+            async with self._api_operation():
                 logger.info(
                     f"[MiHome] 执行带参动作: {device_name or '未命名设备'}"
                     f" -> action={action}, parameter_count={len(in_params)}"
@@ -1945,7 +1968,7 @@ class MiHomeClient:
         self._check_idle()
         self._check_api()
         try:
-            async with self._api_lock:
+            async with self._api_operation():
                 device = await self._run_sync_call(
                     self._prepare_device_sync,
                     did,
@@ -1960,7 +1983,10 @@ class MiHomeClient:
                     if start
                     else "camera-stream-for-google-home-stop-stream"
                 )
-                method = self._build_action_method(device, did, action)
+                try:
+                    method = self._build_action_method(device, did, action)
+                except MiHomeControlError as exc:
+                    raise MiHomeControlError("camera_stream_schema_mismatch") from exc
                 if (method.get("siid"), method.get("aiid")) != (4, 1 if start else 2):
                     raise MiHomeControlError("camera_stream_schema_mismatch")
                 if start:
@@ -1987,6 +2013,8 @@ class MiHomeClient:
             self._handle_control_exception(e, device_name)
 
     def _handle_scene_exception(self, e: Exception, scene_name: str):
+        if isinstance(e, MiHomeAuthError):
+            raise e
         if isinstance(e, asyncio.TimeoutError):
             self.data_manager.update_state(last_scene_error="场景执行超时", last_scene_name=scene_name)
             raise MiHomeClientError("执行场景超时，请检查网络") from e
@@ -2023,6 +2051,8 @@ class MiHomeClient:
             raise MiHomeSceneError("internal_error") from e
 
     def _handle_control_exception(self, e: Exception, device_name: str):
+        if isinstance(e, MiHomeAuthError):
+            raise e
         if isinstance(e, asyncio.TimeoutError):
             self.data_manager.update_state(last_control_error="控制超时", last_control_device=device_name)
             raise MiHomeClientError("下发控制指令超时，请检查网络或设备状态") from e
@@ -2083,6 +2113,7 @@ class MiHomeClient:
                 self._login_status = LOGIN_RUNNING
                 logger.error("[MiHome] 插件终止时登录进程仍在运行")
                 return
+            self._login_generation = getattr(self, "_login_generation", 0) + 1
             self._login_status = LOGIN_IDLE
             session = getattr(self.api, "session", None)
             close_session = getattr(session, "close", None)

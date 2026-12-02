@@ -2,7 +2,7 @@
 
 基于 [AstrBot](https://github.com/AstrBotDevs/AstrBot) 框架开发的米家智能家居云端控制插件，支持聊天指令、场景与 LLM Tool。
 
-当前版本为 **v8.2.0**（2026-12-02）。新增摄像头类别与 `chuangmi.camera.ipc009` 型号适配，支持在米家管理页获取临时 HLS 播放地址。详见 [更新日志](CHANGELOG.md)。
+当前版本为 **v8.2.1**（2026-12-02）。修复米家管理页的摄像头取流反馈，并保留与 AstrBot MCP SDK 1.x 的依赖兼容性。详见 [更新日志](CHANGELOG.md)。
 
 <div align="center">
 
@@ -58,6 +58,7 @@
 * AstrBot `>= 4.24.2`
 * Python `>= 3.10, < 4.0`
 * `mijiaAPI==4.1.3`
+* `httpx[socks]==0.28.1`
 * `qrcode==8.2`
 
 AstrBot 从插件市场安装或更新时会读取 `requirements.txt`。手动部署可在 AstrBot 使用的 Python 环境中执行：
@@ -381,7 +382,7 @@ v8 继续读取原有 `device_map`、`device_category_map`、`scene_tool` 与只
 升级后建议：
 
 1. 将 AstrBot 升级到 `4.24.2` 或更高版本。
-2. 确认依赖已更新到 `mijiaAPI==4.1.3`。
+2. 在 AstrBot 使用的 Python 环境中执行 `python -m pip install -r requirements.txt` 同步依赖。
 3. 打开“米家管理”，同步设备并检查别名、类别和场景缓存。
 4. 新增的 `control_tool` 默认关闭；确需使用时，保留 `admin_only` 并逐项选择 `allowed_devices`。
 5. `/米家登录` 从 v8 起提供管理页安全引导，重新授权请在内置页面扫码。

@@ -131,8 +131,17 @@ class MiHomeDataManager:
                         ok = False
             return ok
 
+    def _state_storage_is_linked(self) -> bool:
+        return self._is_link_or_reparse_point(self.data_dir) or self._is_link_or_reparse_point(
+            self.state_path,
+        )
+
     def load_state(self) -> Dict[str, Any]:
         with self._state_lock:
+            if self._state_storage_is_linked():
+                logger.error("[MiHome] 状态文件不能是链接或重解析点")
+                self._state_corrupt = False
+                return {}
             if not self.state_path.exists():
                 self._state_corrupt = False
                 return {}
@@ -221,6 +230,8 @@ class MiHomeDataManager:
                 excess -= 1
 
     def _backup_corrupt_state(self) -> None:
+        if self._state_storage_is_linked():
+            raise PermissionError("状态文件不能是链接或重解析点")
         self._prune_state_backups()
         backups = self._state_backup_paths()
         matching_backups = [
@@ -244,19 +255,29 @@ class MiHomeDataManager:
         backup_path = self.state_path.with_name(
             f"{self.state_path.name}.corrupt-{time.time_ns()}"
         )
-        shutil.copy2(self.state_path, backup_path)
-        if not self._harden_path(
-            backup_path,
-            0o600,
-            "损坏状态备份",
-        ):
-            raise PermissionError("损坏状态备份权限加固失败")
+        temp_path = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="wb", dir=self.data_dir, prefix=".state-", suffix=".tmp", delete=False,
+            ) as backup_file:
+                temp_path = Path(backup_file.name)
+                if not self._harden_path(temp_path, 0o600, "损坏状态备份"):
+                    raise PermissionError("损坏状态备份权限加固失败")
+                with self.state_path.open("rb") as state_file:
+                    shutil.copyfileobj(state_file, backup_file)
+            os.replace(temp_path, backup_path)
+            temp_path = None
+        finally:
+            if temp_path is not None:
+                self._remove_state_backup(temp_path)
         self._prune_state_backups(preserve=backup_path)
 
     def save_state(self, state: Dict[str, Any]) -> bool:
         with self._state_lock:
             temp_path = None
             try:
+                if self._state_storage_is_linked():
+                    raise PermissionError("状态文件不能是链接或重解析点")
                 if self._state_corrupt and self.state_path.exists():
                     self._backup_corrupt_state()
 
@@ -280,9 +301,9 @@ class MiHomeDataManager:
                     raise PermissionError("临时状态文件权限加固失败")
                 os.replace(temp_path, self.state_path)
                 temp_path = None
+                self._state_corrupt = False
                 if not self._harden_path(self.state_path, 0o600, "状态文件"):
                     return False
-                self._state_corrupt = False
                 return True
             except Exception as e:
                 logger.error(f"[MiHome] 状态保存失败: {e}")
