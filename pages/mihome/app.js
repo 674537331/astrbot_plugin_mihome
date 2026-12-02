@@ -1728,6 +1728,7 @@ function setToolEditingDisabled(disabled) {
 }
 
 async function saveTools() {
+  if (state.authLoggingOut) return;
   if (!state.loaded.tools || !state.toolRevision) {
     showToast("Tool 设置尚未载入", "请先刷新场景 Tool 页面", "error");
     return;
@@ -1762,7 +1763,10 @@ async function saveTools() {
   if (controlRisky) summary.push("高风险提示：当前设备控制 Tool 未限制为仅管理员调用");
 
   const button = $("#save-tools");
-  state.configGeneration += 1;
+  const configGeneration = ++state.configGeneration;
+  const dataGeneration = state.dataGeneration;
+  const isCurrent = () => configGeneration === state.configGeneration
+    && dataGeneration === state.dataGeneration;
   setToolEditingDisabled(true);
   try {
     const confirmed = await openDialog({
@@ -1776,7 +1780,7 @@ async function saveTools() {
       confirmLabel: risky ? "理解风险并保存" : "确认保存",
       danger: risky,
     });
-    if (!confirmed) return;
+    if (!confirmed || !isCurrent() || state.authLoggingOut) return;
 
     setButtonLoading(button, true);
     const saved = await apiPost(ENDPOINTS.tools, {
@@ -1786,6 +1790,7 @@ async function saveTools() {
       ...(controlEnabled ? { confirm_control_tool: true } : {}),
       ...(controlRisky ? { confirm_public_control_tool: true } : {}),
     });
+    if (!isCurrent()) return;
     const nextToolRevision = text(saved && saved.revision).trim();
     const nextMappingRevision = text(saved && saved.mapping_revision).trim();
     if (!nextToolRevision || !nextMappingRevision) {
@@ -1799,7 +1804,7 @@ async function saveTools() {
     renderTools();
     showToast("Tool 权限已保存", "新的权限设置已写入插件配置并生效");
   } catch (error) {
-    showToast("Tool 权限保存失败", getErrorMessage(error), "error");
+    if (isCurrent()) showToast("Tool 权限保存失败", getErrorMessage(error), "error");
   } finally {
     setButtonLoading(button, false);
     setToolEditingDisabled(false);
