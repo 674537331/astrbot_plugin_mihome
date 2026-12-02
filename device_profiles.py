@@ -20,6 +20,7 @@ CATEGORY_SWITCH = "开关类别"
 CATEGORY_PLUG = "插座类别"
 CATEGORY_DOOR_SENSOR = "门磁传感器类别"
 CATEGORY_GAS_SENSOR = "燃气传感器类别"
+CATEGORY_CAMERA = "摄像头类别"
 
 VALID_CATEGORIES = {
     CATEGORY_NONE,
@@ -38,6 +39,7 @@ VALID_CATEGORIES = {
     CATEGORY_PLUG,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
+    CATEGORY_CAMERA,
 }
 
 # ==========================================
@@ -186,6 +188,60 @@ GLOBAL_DISPLAY_MAP = {
 # 📦 类别模板库
 # ==========================================
 CATEGORY_PROFILES = {
+    CATEGORY_CAMERA: {
+        "prop_map": {
+            "夜视": "night_shot",
+            "全彩夜视": "glimmer_full_color",
+            "移动追踪": "motion_tracking",
+            "宽动态": "wdr_mode",
+            "画面翻转": "image_rollover",
+            "时间水印": "time_watermark",
+            "录制模式": "recording_mode",
+        },
+        "value_map": {
+            "开": True,
+            "关": False,
+            "自动": "auto",
+            "常录": "continuous",
+            "事件录制": "event",
+        },
+        "display_map": {
+            "on": "开关",
+            "night_shot": "夜视",
+            "glimmer_full_color": "全彩夜视",
+            "motion_tracking": "移动追踪",
+            "wdr_mode": "宽动态",
+            "image_rollover": "画面翻转",
+            "time_watermark": "时间水印",
+            "recording_mode": "录制模式",
+            "stream_status": "流状态",
+        },
+        "detail_writable": [
+            "on", "night_shot", "glimmer_full_color", "motion_tracking",
+            "wdr_mode", "image_rollover", "time_watermark", "recording_mode",
+        ],
+        "detail_readable": [
+            "on", "night_shot", "glimmer_full_color", "motion_tracking",
+            "wdr_mode", "image_rollover", "time_watermark", "recording_mode",
+            "stream_status",
+        ],
+        "detail_actions": ["start-hls-stream", "stop-stream", "pop-up"],
+        "action_map": {},
+        "help_examples": {
+            "夜视": ["开", "关"],
+            "全彩夜视": ["开", "关"],
+            "移动追踪": ["开", "关"],
+        },
+        "action_examples": {
+            "start-hls-stream": "启动 HLS 取流（返回 m3u8 地址，可交给播放器或 ffmpeg）",
+            "stop-stream": "停止取流，省云端配额",
+            "pop-up": "云台复位",
+        },
+        "help_hints": {
+            "夜视": "全彩夜视开启后夜间也是彩色画面，更耗电",
+            "start-hls-stream": "取流地址有时效，过期需重新启动",
+        },
+    },
     CATEGORY_AC: {
         "prop_map": {
             "温度": "target_temperature",

@@ -90,6 +90,17 @@ DEVICE_SYNC_ERROR_PREFIXES = (
 )
 
 
+# 需要固定 in 入参的 MIoT 动作：摄像头取流类的 aiid 必须带一个流类型参数，
+# 否则云端返回 -704220025「Action参数个数不匹配」。
+ACTION_FIXED_IN = {
+    "start-hls-stream": [1],
+    "start-rtsp-stream": [1],
+    "start-p2p-stream": [1],
+    "stop-stream": [1],
+    "p2p-stream-stop-stream": [1],
+    "camera-stream-for-google-home-stop-stream": [1],
+}
+
 class MiHomeClientError(Exception):
     pass
 
@@ -1841,6 +1852,12 @@ class MiHomeClient:
                 if not method:
                     raise MiHomeControlError(f"action_schema_missing:{action}")
                 method["did"] = did
+                # 摄像头取流类动作要求固定入参（HLS 传 [1]），缺参会报
+                # 「Action参数个数不匹配」(-704220025)。此处按动作名补齐，
+                # 未列出的动作保持原有不带参行为。
+                fixed_in = ACTION_FIXED_IN.get(action)
+                if fixed_in is not None:
+                    method["in"] = list(fixed_in)
                 response = await self._run_sync_call(
                     self.api.run_action,
                     method,
