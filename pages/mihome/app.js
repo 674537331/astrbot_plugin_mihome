@@ -10,6 +10,7 @@
  * POST devices/sync
  * POST devices/mappings
  * GET  devices/status?alias=...
+ * POST devices/camera/stream
  * GET  scenes
  * POST scenes/sync
  * GET  tools
@@ -26,6 +27,7 @@ const ENDPOINTS = Object.freeze({
   devicesSync: "devices/sync",
   deviceMappings: "devices/mappings",
   deviceStatus: "devices/status",
+  cameraStream: "devices/camera/stream",
   scenes: "scenes",
   scenesSync: "scenes/sync",
   tools: "tools",
@@ -50,6 +52,7 @@ const DEVICE_CATEGORIES = Object.freeze([
   "插座类别",
   "门磁传感器类别",
   "燃气传感器类别",
+  "摄像头类别",
 ]);
 
 const VIEW_META = Object.freeze({
@@ -849,6 +852,7 @@ function normalizeDevices(payload) {
         did,
         cloudName: text(item.cloud_name ?? item.name, "未命名设备").trim() || "未命名设备",
         model: text(item.model).trim(),
+        cameraHlsSupported: item.camera_hls_supported === true,
         alias: primary.alias,
         category: state.categories.includes(category) ? category : "无类别",
         legacyMappings,
@@ -1326,10 +1330,58 @@ function findDevice(did) {
 
 function closeDeviceDetail() {
   state.drawerRequestId += 1;
+  resetCameraStream();
   $("#device-detail-layer").hidden = true;
   document.body.style.overflow = "";
   if (state.drawerPreviousFocus && typeof state.drawerPreviousFocus.focus === "function") {
     state.drawerPreviousFocus.focus();
+  }
+}
+
+function resetCameraStream() {
+  const url = $("#camera-stream-url");
+  url.value = "";
+  url.hidden = true;
+  setText("#camera-stream-message", "");
+  setButtonLoading($("#camera-stream-start"), false);
+  setButtonLoading($("#camera-stream-stop"), false);
+}
+
+async function setCameraStream(device, start) {
+  const requestId = state.drawerRequestId;
+  const generation = state.dataGeneration;
+  const isCurrent = () => requestId === state.drawerRequestId && generation === state.dataGeneration;
+  const startButton = $("#camera-stream-start");
+  const stopButton = $("#camera-stream-stop");
+  const button = start ? startButton : stopButton;
+  const otherButton = start ? stopButton : startButton;
+  const url = $("#camera-stream-url");
+  setButtonLoading(button, true);
+  otherButton.disabled = true;
+  url.value = "";
+  url.hidden = true;
+  setText("#camera-stream-message", start ? "正在获取临时地址…" : "正在停止取流…");
+  try {
+    const payload = await apiPost(ENDPOINTS.cameraStream, {
+      alias: device.alias.trim(),
+      did: device.did,
+      start,
+    });
+    if (!isCurrent()) return;
+    if (start) {
+      url.value = payload.url;
+      url.hidden = false;
+      setText("#camera-stream-message", "复制临时地址到支持 HLS 的播放器。");
+    } else {
+      setText("#camera-stream-message", "已停止取流。");
+    }
+  } catch (error) {
+    if (isCurrent()) setText("#camera-stream-message", getErrorMessage(error));
+  } finally {
+    if (isCurrent()) {
+      setButtonLoading(button, false);
+      otherButton.disabled = false;
+    }
   }
 }
 
@@ -1389,6 +1441,10 @@ async function showDeviceStatus(device) {
   $("#device-detail-loading").hidden = false;
   $("#device-detail-content").hidden = true;
   $("#device-detail-error").hidden = true;
+  resetCameraStream();
+  $("#camera-stream").hidden = !device.cameraHlsSupported;
+  $("#camera-stream-start").onclick = () => setCameraStream(device, true);
+  $("#camera-stream-stop").onclick = () => setCameraStream(device, false);
   $(".device-drawer .icon-button").focus();
 
   const generation = state.dataGeneration;

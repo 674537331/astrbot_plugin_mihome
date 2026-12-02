@@ -160,6 +160,28 @@ class _Plugin:
 
 
 class AccessAndDiscoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_camera_profile_stays_readonly_for_llm_even_when_allowlisted(self):
+        plugin = _Plugin(model="chuangmi.camera.ipc009")
+        service = control_module.MiHomeControlTools(plugin)
+        profile = control_module.get_model_profile(plugin._model)
+        self.assertEqual(profile["property_value_map"]["night_shot"]["自动"], 2)
+        self.assertIn("motion_tracking", profile["detail_readable"])
+        self.assertNotIn("motion_tracking", profile["detail_writable"])
+
+        inspected = json.loads(await service.inspect_device(_Event(), "客厅空调"))
+        self.assertEqual(inspected["category"], "摄像头类别")
+        self.assertFalse(inspected["direct_control_supported"])
+        self.assertEqual(inspected["writable_properties"], [])
+        self.assertEqual(inspected["actions"], [])
+        self.assertIn("仅供管理员手动操作", await service.call_action(
+            _Event(), "客厅空调", "start-hls-stream",
+        ))
+        self.assertIn("仅供管理员手动操作", await service.control_device(
+            _Event(), "客厅空调", [{"prop": "on", "value": False}],
+        ))
+        plugin.client.run_action.assert_not_awaited()
+        plugin.client.set_property.assert_not_awaited()
+
     async def test_control_tool_fails_closed_when_allowlist_is_empty(self):
         plugin = _Plugin(allowed=[])
         service = control_module.MiHomeControlTools(plugin)
@@ -1763,6 +1785,75 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
             client.api.run_action.call_args.args[0]["aiid"],
             1,
         )
+
+    def _camera_stream_client(self, model="chuangmi.camera.ipc009"):
+        client = object.__new__(client_module.MiHomeClient)
+        client._login_status = client_module.LOGIN_IDLE
+        client._api_lock = asyncio.Lock()
+        client.data_manager = MagicMock()
+        client.api = types.SimpleNamespace(run_action=MagicMock())
+        device = types.SimpleNamespace(
+            model=model,
+            action_list={
+                "start-hls-stream": types.SimpleNamespace(method={"siid": 4, "aiid": 1}),
+                "stop-stream": types.SimpleNamespace(method={"siid": 3, "aiid": 2}),
+                "camera-stream-for-google-home-stop-stream": types.SimpleNamespace(
+                    method={"siid": 4, "aiid": 2},
+                ),
+            },
+        )
+        client._prepare_device_sync = MagicMock(return_value=device)
+        return client, device
+
+    async def test_camera_stream_start_reads_address_and_stop_targets_hls_service(self):
+        client, device = self._camera_stream_client()
+        url = "https://cn01.livestreaming.io.mi.com/stream.m3u8?test=value"
+        client.api.run_action.return_value = {"code": 0, "out": [url]}
+        self.assertEqual(await client.set_camera_hls_stream("did", True, "摄像头"), url)
+        client.api.run_action.assert_called_once_with(
+            {"did": "did", "siid": 4, "aiid": 1, "in": [1]},
+        )
+        self.assertNotIn("in", device.action_list["start-hls-stream"].method)
+        self.assertNotIn(url, str(client.data_manager.update_state.call_args_list))
+
+        client.api.run_action.reset_mock()
+        client.api.run_action.return_value = {"code": 0}
+        self.assertIsNone(await client.set_camera_hls_stream("did", False, "摄像头"))
+        client.api.run_action.assert_called_once_with({"did": "did", "siid": 4, "aiid": 2})
+
+    async def test_camera_stream_requires_exact_model_and_service(self):
+        client, device = self._camera_stream_client("other.camera.model")
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "unsupported_model"):
+            await client.set_camera_hls_stream("did", True, "摄像头")
+        client.api.run_action.assert_not_called()
+
+        device.model = "chuangmi.camera.ipc009"
+        device.action_list["camera-stream-for-google-home-stop-stream"].method["siid"] = 3
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "schema_mismatch"):
+            await client.set_camera_hls_stream("did", False, "摄像头")
+        client.api.run_action.assert_not_called()
+
+    async def test_generic_actions_do_not_inherit_hls_parameters(self):
+        client, _device = self._camera_stream_client("other.camera.model")
+        client.api.run_action.return_value = {"code": 0}
+        self.assertTrue(await client.run_action("did", "start-hls-stream"))
+        client.api.run_action.assert_called_once_with({"did": "did", "siid": 4, "aiid": 1})
+
+    async def test_camera_stream_rejects_unconfirmed_or_untrusted_output(self):
+        client, _device = self._camera_stream_client()
+        trusted = "https://cn01.livestreaming.io.mi.com/live.m3u8"
+        for response, reason in (
+            ({"code": 1, "out": [trusted]}, "unconfirmed"),
+            ({"code": False, "out": [trusted]}, "unconfirmed"),
+            ({"code": 0, "out": []}, "invalid_url"),
+            ({"code": 0, "out": ["http://cn01.livestreaming.io.mi.com/live.m3u8"]}, "invalid_url"),
+            ({"code": 0, "out": ["https://livestreaming.io.mi.com.example.org/live.m3u8"]}, "invalid_url"),
+            ({"code": 0, "out": ["https://example.org@livestreaming.io.mi.com/live.m3u8"]}, "invalid_url"),
+        ):
+            with self.subTest(reason=reason, response=response):
+                client.api.run_action.return_value = response
+                with self.assertRaisesRegex(client_module.MiHomeControlError, reason):
+                    await client.set_camera_hls_stream("did", True, "摄像头")
 
     async def test_shared_device_capabilities_use_shared_directory_fallback(self):
         client = object.__new__(client_module.MiHomeClient)

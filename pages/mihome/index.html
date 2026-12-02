@@ -410,6 +410,15 @@
           <strong>状态读取失败</strong>
           <p id="device-detail-error-message">请稍后重试。</p>
         </div>
+        <section class="camera-stream" id="camera-stream" aria-labelledby="camera-stream-title" hidden>
+          <h3 id="camera-stream-title">摄像头直播</h3>
+          <div class="button-row">
+            <button class="button button-primary" id="camera-stream-start" type="button">获取 HLS 地址</button>
+            <button class="button button-ghost" id="camera-stream-stop" type="button">停止取流</button>
+          </div>
+          <p id="camera-stream-message" role="status"></p>
+          <input id="camera-stream-url" type="text" aria-label="临时 HLS 地址" autocomplete="off" spellcheck="false" readonly hidden>
+        </section>
       </div>
     </aside>
   </div>

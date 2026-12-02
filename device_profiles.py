@@ -20,6 +20,8 @@ CATEGORY_SWITCH = "开关类别"
 CATEGORY_PLUG = "插座类别"
 CATEGORY_DOOR_SENSOR = "门磁传感器类别"
 CATEGORY_GAS_SENSOR = "燃气传感器类别"
+CATEGORY_CAMERA = "摄像头类别"
+CAMERA_HLS_MODEL = "chuangmi.camera.ipc009"
 
 VALID_CATEGORIES = {
     CATEGORY_NONE,
@@ -38,6 +40,7 @@ VALID_CATEGORIES = {
     CATEGORY_PLUG,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
+    CATEGORY_CAMERA,
 }
 
 # ==========================================
@@ -186,6 +189,32 @@ GLOBAL_DISPLAY_MAP = {
 # 📦 类别模板库
 # ==========================================
 CATEGORY_PROFILES = {
+    CATEGORY_CAMERA: {
+        "prop_map": {
+            "夜视": "night_shot",
+            "全彩夜视": "glimmer_full_color",
+            "宽动态": "wdr_mode",
+            "画面翻转": "image_rollover",
+            "时间水印": "time_watermark",
+            "录制模式": "recording_mode",
+        },
+        "display_map": {
+            "on": "开关",
+            "night_shot": "夜视",
+            "glimmer_full_color": "全彩夜视",
+            "motion_tracking": "移动追踪",
+            "wdr_mode": "宽动态",
+            "image_rollover": "画面翻转",
+            "time_watermark": "时间水印",
+            "recording_mode": "录制模式",
+            "stream_status": "RTSP 流状态",
+        },
+        "detail_readable": [
+            "on", "night_shot", "glimmer_full_color", "motion_tracking",
+            "wdr_mode", "image_rollover", "time_watermark", "recording_mode",
+            "stream_status",
+        ],
+    },
     CATEGORY_AC: {
         "prop_map": {
             "温度": "target_temperature",
@@ -881,6 +910,36 @@ CATEGORY_PROFILES = {
 # 🎯 型号精确模板库
 # ==========================================
 MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
+    # PR #25 提供实机报告，属性类型与动作编号以该型号的公开 MIoT 规格为准。
+    CAMERA_HLS_MODEL: {
+        **CATEGORY_PROFILES[CATEGORY_CAMERA],
+        "category": CATEGORY_CAMERA,
+        "allow_llm_control": False,
+        "value_map": {"开": True, "关": False},
+        "property_value_map": {
+            "night_shot": {"关": 0, "开": 1, "自动": 2},
+            "image_rollover": {"正常": 0, "翻转": 180},
+            "recording_mode": {"不录制": 1, "常录": 2, "事件录制": 3},
+        },
+        "value_display_map": {
+            "night_shot": {0: "关闭", 1: "开启", 2: "自动"},
+            "image_rollover": {0: "正常", 180: "翻转"},
+            "recording_mode": {1: "不录制", 2: "常录", 3: "事件录制"},
+            "stream_status": {1: "可用", 2: "使用中", 3: "不可用"},
+        },
+        "detail_writable": [
+            "on", "night_shot", "glimmer_full_color", "wdr_mode",
+            "image_rollover", "time_watermark", "recording_mode",
+        ],
+        "help_examples": {
+            "夜视": ["自动", "开", "关"],
+            "全彩夜视": ["开", "关"],
+            "宽动态": ["开", "关"],
+            "画面翻转": ["正常", "翻转"],
+            "时间水印": ["开", "关"],
+            "录制模式": ["常录", "事件录制", "不录制"],
+        },
+    },
     # Issue #20: names and units verified against the supplied public MIoT spec.
     "cuco.plug.v3": {
         "category": CATEGORY_PLUG,

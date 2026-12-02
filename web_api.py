@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """米家插件的 AstrBot Plugin Pages 后端。
 
-这里仅提供账号授权、配置、同步和诊断能力。为避免 WebUI 变成另一个
-“米家遥控器”，本模块刻意不注册任何设备控制或场景执行接口。
+这里提供账号授权、配置、同步、设备状态、指定型号的摄像头取流及诊断。
 
 ``Context.register_web_api`` 注册的路由由 AstrBot Dashboard 统一鉴权；
 本模块通过 Dashboard Plugin Pages 桥接提供管理接口。
@@ -27,9 +26,11 @@ from astrbot.api import logger
 from astrbot.api.web import json_response, request
 
 from .device_profiles import (
+    CAMERA_HLS_MODEL,
     CATEGORY_AC,
     CATEGORY_AIR_FRYER,
     CATEGORY_BODY_SCALE,
+    CATEGORY_CAMERA,
     CATEGORY_COOKER,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_FAN,
@@ -47,7 +48,7 @@ from .device_profiles import (
     has_model_profile,
     resolve_effective_category,
 )
-from .mihome_client import MiHomeAuthError, MiHomeClientError
+from .mihome_client import MiHomeAuthError, MiHomeClientError, MiHomeControlError
 
 PLUGIN_NAME = "astrbot_plugin_mihome"
 
@@ -73,6 +74,7 @@ CATEGORY_OPTIONS = (
     CATEGORY_PLUG,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
+    CATEGORY_CAMERA,
 )
 
 _MAPPING_REVISION_KEYS = (
@@ -249,7 +251,7 @@ def _sensitive_json_response(
     *,
     status_code: int = 200,
 ):
-    """为可能含短时登录票据的响应显式禁用缓存。"""
+    """为包含临时凭证的响应禁用缓存。"""
 
     response = json_response(payload, status_code=status_code)
     headers = getattr(response, "headers", None)
@@ -424,6 +426,12 @@ class MiHomeWebAPI:
             "/devices/status",
             self.get_readonly_device_status,
             "米家 WebUI：读取已配置设备状态",
+        )
+        register(
+            "POST",
+            "/devices/camera/stream",
+            self.set_camera_stream,
+            "米家 WebUI：获取或停止摄像头 HLS 流",
         )
         register("GET", "/scenes", self.get_scenes, "米家 WebUI：场景缓存")
         register("POST", "/scenes/sync", self.sync_scenes, "米家 WebUI：同步场景")
@@ -689,6 +697,7 @@ class MiHomeWebAPI:
                     "aliases": aliases,
                     "mappings": mappings,
                     "profile_matched": has_model_profile(model),
+                    "camera_hls_supported": model == CAMERA_HLS_MODEL,
                 }
             )
 
@@ -724,6 +733,7 @@ class MiHomeWebAPI:
                     "aliases": sorted(aliases),
                     "mappings": mappings,
                     "profile_matched": has_model_profile(model),
+                    "camera_hls_supported": model == CAMERA_HLS_MODEL,
                     "missing_from_cloud": True,
                 }
             )
@@ -1456,6 +1466,38 @@ class MiHomeWebAPI:
                 "read_only": True,
             }
         )
+
+    async def set_camera_stream(self):
+        data = await self._read_json_body()
+        alias = data.get("alias")
+        expected_did = data.get("did")
+        start = data.get("start")
+        if not isinstance(alias, str) or not alias or alias != alias.strip():
+            raise WebAPIError("请提供已配置的精确设备别名。")
+        if not isinstance(expected_did, str) or not _DID_PATTERN.fullmatch(expected_did):
+            raise WebAPIError("设备标识无效，请刷新设备列表。")
+        if not isinstance(start, bool):
+            raise WebAPIError("请选择获取地址或停止取流。")
+
+        self._ensure_operation_available()
+        async with self._operation_lock:
+            device_map, _categories, errors = self._mapping_snapshot()
+            if errors:
+                raise WebAPIError("设备映射配置无效，请先修复配置。", 409)
+            did = device_map.get(alias)
+            if not did:
+                raise WebAPIError("请先保存该设备的别名。", 404)
+            if did != expected_did:
+                raise WebAPIError("设备别名已重新绑定，请刷新设备列表。", 409)
+            try:
+                url = await self._client.set_camera_hls_stream(did, start, alias)
+            except MiHomeControlError as exc:
+                if str(exc) == "camera_stream_unsupported_model":
+                    raise WebAPIError("当前型号尚未适配 HLS 取流。", 422) from exc
+                if str(exc) == "camera_stream_invalid_url":
+                    raise WebAPIError("米家云端未返回有效的 HLS 地址。", 502) from exc
+                raise WebAPIError("米家云端未确认取流操作，请检查设备状态。", 502) from exc
+        return _sensitive_json_response({"ok": True, "url": url} if start else {"ok": True})
 
     # ------------------------------------------------------------------
     # 场景（仅同步与展示，不提供执行）

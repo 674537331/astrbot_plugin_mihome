@@ -700,6 +700,20 @@ svg { display: block; fill: currentColor; }
 .state-item strong { margin-top: 4px; font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .readonly-note { display: flex; gap: 8px; margin-top: 18px; padding: 11px; border-radius: 10px; background: var(--green-soft); color: var(--green); font-size: 10px; }
 .readonly-note svg { width: 16px; height: 16px; flex: 0 0 auto; }
+.camera-stream { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.camera-stream h3 { margin: 0 0 10px; font-size: 14px; }
+.camera-stream p { margin: 10px 0 0; color: var(--text-secondary); font-size: 11px; }
+.camera-stream p:empty { display: none; }
+.camera-stream input {
+  width: 100%;
+  margin-top: 8px;
+  padding: 9px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg-muted);
+  color: var(--text);
+  font: inherit;
+}
 .drawer-error { display: grid; min-height: 230px; place-items: center; align-content: center; text-align: center; }
 .drawer-error > span { display: grid; width: 44px; height: 44px; place-items: center; border-radius: 50%; background: var(--red-soft); color: var(--red); font-size: 20px; font-weight: 750; }
 .drawer-error strong { margin-top: 12px; font-size: 14px; }
