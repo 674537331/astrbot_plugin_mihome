@@ -23,12 +23,12 @@ from .device_profiles import (
     get_device_display_map,
     get_device_help_examples,
     get_device_help_hints,
+    get_model_profile,
     get_device_property_value_map,
     get_device_prop_map,
     get_device_val_map,
     get_reverse_action_map as get_device_reverse_action_map,
     get_reverse_prop_map as get_device_reverse_prop_map,
-    has_model_profile,
     normalize_category,
     resolve_effective_category,
 )
@@ -164,7 +164,7 @@ class MiHomeControlTools:
         is_ir = self._is_ir_device(did, model)
         # 手工类别映射可继续服务人工命令和状态展示，但不能替代精确型号画像
         # 成为 LLM 物理控制的授权依据。
-        has_static_profile = bool(has_model_profile(model))
+        profile = get_model_profile(model)
         return {
             "alias": alias,
             "did": did,
@@ -172,7 +172,8 @@ class MiHomeControlTools:
             "configured_category": configured_category,
             "category": effective_category,
             "is_ir": is_ir,
-            "has_static_profile": has_static_profile,
+            "has_static_profile": bool(profile),
+            "allow_llm_control": profile.get("allow_llm_control", True),
         }, None
 
     @staticmethod
@@ -207,6 +208,9 @@ class MiHomeControlTools:
             )
             if not is_denied_device_action(action)
         ]
+        if not device["allow_llm_control"]:
+            writable_keys = []
+            action_keys = []
         reverse_props = get_device_reverse_prop_map(model=model, category=category)
         reverse_actions = get_device_reverse_action_map(
             model=model,
@@ -259,6 +263,8 @@ class MiHomeControlTools:
         }
         if device["is_ir"]:
             result["unsupported_reason"] = "红外设备不开放直接控制，请改用米家场景。"
+        elif not device["allow_llm_control"]:
+            result["unsupported_reason"] = "该设备的属性控制仅供管理员手动操作。"
         elif not device["has_static_profile"]:
             result["unsupported_reason"] = (
                 "未配置受信任的型号或类别画像；动态发现结果仅供检查。"

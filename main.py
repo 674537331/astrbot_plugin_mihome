@@ -27,6 +27,7 @@ from .device_profiles import (
     CATEGORY_FAN,
     CATEGORY_TH_SENSOR,
     CATEGORY_BODY_SCALE,
+    CATEGORY_CAMERA,
     CATEGORY_VACUUM,
     CATEGORY_WATER_HEATER,
     CATEGORY_ROUTER,
@@ -104,10 +105,11 @@ READONLY_ALLOWED_CATEGORIES = {
     CATEGORY_PLUG,
     CATEGORY_DOOR_SENSOR,
     CATEGORY_GAS_SENSOR,
+    CATEGORY_CAMERA,
 }
 
 
-@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.1.5")
+@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.2.0")
 class MiHomeControlPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)

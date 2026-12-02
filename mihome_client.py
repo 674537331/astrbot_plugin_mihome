@@ -67,7 +67,7 @@ except ImportError:
         pass
 
 from .data_manager import MiHomeDataManager  # noqa: E402
-from .device_profiles import get_model_profile  # noqa: E402
+from .device_profiles import CAMERA_HLS_MODEL, get_model_profile  # noqa: E402
 
 LOGIN_IDLE = "idle"
 LOGIN_RUNNING = "running"
@@ -88,18 +88,9 @@ DEVICE_SYNC_ERROR_PREFIXES = (
     "云端接口异常",
     "系统级同步异常:",
 )
+CAMERA_HLS_HOST = "livestreaming.io.mi.com"
+MAX_HLS_URL_LENGTH = 8192
 
-
-# 需要固定 in 入参的 MIoT 动作：摄像头取流类的 aiid 必须带一个流类型参数，
-# 否则云端返回 -704220025「Action参数个数不匹配」。
-ACTION_FIXED_IN = {
-    "start-hls-stream": [1],
-    "start-rtsp-stream": [1],
-    "start-p2p-stream": [1],
-    "stop-stream": [1],
-    "p2p-stream-stop-stream": [1],
-    "camera-stream-for-google-home-stop-stream": [1],
-}
 
 class MiHomeClientError(Exception):
     pass
@@ -484,6 +475,52 @@ class MiHomeClient:
             elif code != 0:
                 raise MiHomeControlError(f"cloud_rejected:{code}")
         return confirmed if saw_code else False
+
+    @staticmethod
+    def _build_action_method(
+        device: Any,
+        did: str,
+        action: str,
+    ) -> Dict[str, Any]:
+        action_list = getattr(device, "action_list", {})
+        if not isinstance(action_list, dict) or action not in action_list:
+            raise MiHomeControlError(f"action_not_found:{action}")
+        method = dict(getattr(action_list[action], "method", {}) or {})
+        if not method:
+            raise MiHomeControlError(f"action_schema_missing:{action}")
+        method["did"] = did
+        return method
+
+    @staticmethod
+    def _read_camera_hls_url(response: Dict[str, Any]) -> str:
+        outputs = response.get("out")
+        if not isinstance(outputs, list) or len(outputs) != 1:
+            raise MiHomeControlError("camera_stream_invalid_url")
+        value = outputs[0]
+        if (
+            not isinstance(value, str)
+            or not value
+            or len(value) > MAX_HLS_URL_LENGTH
+            or re.search(r"[\s\x00-\x1f\x7f\\]", value)
+        ):
+            raise MiHomeControlError("camera_stream_invalid_url")
+
+        try:
+            url = parse.urlsplit(value)
+            host = url.hostname or ""
+            valid = (
+                url.scheme == "https"
+                and (host == CAMERA_HLS_HOST or host.endswith(f".{CAMERA_HLS_HOST}"))
+                and url.username is None
+                and url.port in {None, 443}
+                and url.path.endswith(".m3u8")
+                and not url.fragment
+            )
+        except ValueError:
+            valid = False
+        if not valid:
+            raise MiHomeControlError("camera_stream_invalid_url")
+        return value
 
     def _build_property_method(
         self,
@@ -1844,20 +1881,7 @@ class MiHomeClient:
                     warn_after=15.0,
                     operation="准备动作控制",
                 )
-                action_list = getattr(device, "action_list", {})
-                if not isinstance(action_list, dict) or action not in action_list:
-                    raise MiHomeControlError(f"action_not_found:{action}")
-                action_info = action_list[action]
-                method = dict(getattr(action_info, "method", {}) or {})
-                if not method:
-                    raise MiHomeControlError(f"action_schema_missing:{action}")
-                method["did"] = did
-                # 摄像头取流类动作要求固定入参（HLS 传 [1]），缺参会报
-                # 「Action参数个数不匹配」(-704220025)。此处按动作名补齐，
-                # 未列出的动作保持原有不带参行为。
-                fixed_in = ACTION_FIXED_IN.get(action)
-                if fixed_in is not None:
-                    method["in"] = list(fixed_in)
+                method = self._build_action_method(device, did, action)
                 response = await self._run_sync_call(
                     self.api.run_action,
                     method,
@@ -1893,15 +1917,7 @@ class MiHomeClient:
                     warn_after=15.0,
                     operation="准备带参动作",
                 )
-                action_list = getattr(device, "action_list", {})
-                if not isinstance(action_list, dict) or action not in action_list:
-                    raise MiHomeControlError(f"action_not_found:{action}")
-
-                action_info = action_list[action]
-                method = dict(getattr(action_info, "method", {}) or {})
-                if not method:
-                    raise MiHomeControlError(f"action_schema_missing:{action}")
-                method["did"] = did
+                method = self._build_action_method(device, did, action)
                 method["in"] = in_params
                 response = await self._run_sync_call(
                     self.api.run_action,
@@ -1917,6 +1933,58 @@ class MiHomeClient:
             return confirmed
         except Exception as e:
             self._handle_control_exception(e, device_name or did)
+
+    async def set_camera_hls_stream(
+        self,
+        did: str,
+        start: bool,
+        device_name: str,
+    ) -> Optional[str]:
+        """管理已适配摄像头的 HLS 流，启动时返回临时播放地址。"""
+
+        self._check_idle()
+        self._check_api()
+        try:
+            async with self._api_lock:
+                device = await self._run_sync_call(
+                    self._prepare_device_sync,
+                    did,
+                    warn_after=15.0,
+                    operation="准备摄像头取流",
+                )
+                if getattr(device, "model", None) != CAMERA_HLS_MODEL:
+                    raise MiHomeControlError("camera_stream_unsupported_model")
+
+                action = (
+                    "start-hls-stream"
+                    if start
+                    else "camera-stream-for-google-home-stop-stream"
+                )
+                method = self._build_action_method(device, did, action)
+                if (method.get("siid"), method.get("aiid")) != (4, 1 if start else 2):
+                    raise MiHomeControlError("camera_stream_schema_mismatch")
+                if start:
+                    method["in"] = [1]
+                response = await self._run_sync_call(
+                    self.api.run_action,
+                    method,
+                    warn_after=15.0,
+                    operation="更新摄像头取流",
+                )
+                if (
+                    not isinstance(response, dict)
+                    or type(response.get("code")) not in (int, str)
+                    or not self._validate_action_response(response)
+                ):
+                    raise MiHomeControlError("camera_stream_unconfirmed")
+                url = self._read_camera_hls_url(response) if start else None
+            self.data_manager.update_state(
+                last_control_error="",
+                last_control_device=device_name,
+            )
+            return url
+        except Exception as e:
+            self._handle_control_exception(e, device_name)
 
     def _handle_scene_exception(self, e: Exception, scene_name: str):
         if isinstance(e, asyncio.TimeoutError):

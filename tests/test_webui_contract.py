@@ -10,6 +10,7 @@ import sys
 import types
 import unittest
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,8 +56,12 @@ def load_web_api_module():
     class MiHomeClientError(Exception):
         pass
 
+    class MiHomeControlError(MiHomeClientError):
+        pass
+
     client_module.MiHomeAuthError = MiHomeAuthError
     client_module.MiHomeClientError = MiHomeClientError
+    client_module.MiHomeControlError = MiHomeControlError
     sys.modules[client_module.__name__] = client_module
 
     astrbot = types.ModuleType("astrbot")
@@ -230,6 +235,7 @@ class WebAPIBehaviorTests(unittest.TestCase):
                 ("devices/sync", "POST"),
                 ("devices/mappings", "POST"),
                 ("devices/status", "GET"),
+                ("devices/camera/stream", "POST"),
                 ("scenes", "GET"),
                 ("scenes/sync", "POST"),
                 ("tools", "GET"),
@@ -241,6 +247,36 @@ class WebAPIBehaviorTests(unittest.TestCase):
         route_text = "\n".join(path for path, *_rest in registered).lower()
         for forbidden in ("control", "execute", "run_scene", "set_prop", "action"):
             self.assertNotIn(forbidden, route_text)
+
+    def test_camera_stream_requires_saved_alias_and_current_did(self):
+        api, plugin = self.build_api({"device_map": {"摄像头": "device-a"}})
+        plugin.client.set_camera_hls_stream = AsyncMock()
+        handler = self.web._safe_handler(api.set_camera_stream)
+
+        for payload, status in (
+            ({"alias": "未保存", "did": "device-a", "start": True}, 404),
+            ({"alias": "摄像头", "did": "device-b", "start": True}, 409),
+            ({"alias": "摄像头", "did": "device-a", "start": "true"}, 400),
+        ):
+            with self.subTest(payload=payload):
+                self.set_request_payload(payload)
+                self.assertEqual(asyncio.run(handler())["status_code"], status)
+        plugin.client.set_camera_hls_stream.assert_not_awaited()
+
+    def test_camera_stream_returns_a_non_cacheable_address(self):
+        api, plugin = self.build_api({"device_map": {"摄像头": "device-a"}})
+        url = "https://cn01.livestreaming.io.mi.com/test.m3u8"
+        plugin.client.set_camera_hls_stream = AsyncMock(return_value=url)
+        self.set_request_payload({"alias": "摄像头", "did": "device-a", "start": True})
+
+        def respond(payload, **_):
+            return types.SimpleNamespace(payload=payload, headers={})
+
+        with patch.object(self.web, "json_response", side_effect=respond):
+            response = asyncio.run(api.set_camera_stream())
+        self.assertEqual(response.payload, {"ok": True, "url": url})
+        self.assertIn("no-store", response.headers["Cache-Control"])
+        plugin.client.set_camera_hls_stream.assert_awaited_once_with("device-a", True, "摄像头")
 
     def test_mapping_validation_accepts_multiple_aliases_for_one_did(self):
         api, _plugin = self.build_api()
