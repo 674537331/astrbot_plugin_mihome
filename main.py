@@ -21,6 +21,7 @@ from .mihome_client import (
 )
 from .device_profiles import (
     normalize_category,
+    CAMERA_HLS_MODEL,
     CATEGORY_NONE,
     CATEGORY_AC,
     CATEGORY_PURIFIER,
@@ -107,6 +108,17 @@ READONLY_ALLOWED_CATEGORIES = {
     CATEGORY_GAS_SENSOR,
     CATEGORY_CAMERA,
 }
+
+CAMERA_HLS_COMMANDS = {
+    "开始取流",
+    "启动取流",
+    "取流",
+    "停止取流",
+    "停流",
+    "start_hls_stream",
+    "camera_stream_for_google_home_stop_stream",
+}
+CAMERA_HLS_MANAGEMENT_HINT = "请在米家管理 → 设备管理 → 状态中获取 HLS 地址或停止取流。"
 
 
 @register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.2.0")
@@ -951,6 +963,9 @@ class MiHomeControlPlugin(Star):
             for act_cn in action_examples:
                 msg_lines.append(f"- /米家控制 {alias} {act_cn}")
 
+        if model == CAMERA_HLS_MODEL:
+            msg_lines.append(f"\n{CAMERA_HLS_MANAGEMENT_HINT}")
+
         if len(msg_lines) <= 2:
             msg_lines.append("该设备当前以状态查看为主，暂无推荐控制项。")
             msg_lines.append(f"💡 可发送 /米家详情 {alias} 查看实时状态。")
@@ -1004,6 +1019,10 @@ class MiHomeControlPlugin(Star):
         configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
         model = self._get_model_by_did(did)
         category = resolve_effective_category(model=model, category=configured_category)
+        full_command_norm = self._normalize_action_token(" ".join(remaining_parts))
+        if model == CAMERA_HLS_MODEL and full_command_norm in CAMERA_HLS_COMMANDS:
+            yield event.plain_result(CAMERA_HLS_MANAGEMENT_HINT)
+            return
 
         prop_map = get_device_prop_map(model=model, category=category)
         val_map = get_device_val_map(model=model, category=category)
@@ -1039,7 +1058,6 @@ class MiHomeControlPlugin(Star):
                 f"[MiHome] 动态动作菜单探测失败: {type(e).__name__}"
             )
 
-        full_command_norm = self._normalize_action_token(" ".join(remaining_parts))
         compact_command_norm = self._normalize_action_token("".join(remaining_parts))
 
         matched_action = None
