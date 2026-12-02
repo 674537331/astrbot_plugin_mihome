@@ -1324,6 +1324,29 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
             client_module.LOGIN_RUNNING,
         )
 
+    async def test_failed_worker_output_is_not_returned_or_saved(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client.data_manager = MagicMock()
+        client.data_manager.auth_exists.return_value = True
+        client._api_lock = asyncio.Lock()
+        client._login_status = client_module.LOGIN_IDLE
+        client._login_process = None
+        client._worker_script = "_login_worker.py"
+        marker = b"private-worker-data"
+        process = types.SimpleNamespace(
+            returncode=1,
+            stdout=types.SimpleNamespace(read=AsyncMock(side_effect=[marker * 100, b""])),
+            wait=AsyncMock(return_value=1),
+        )
+
+        with patch.object(client_module.asyncio, "create_subprocess_exec", return_value=process):
+            result = await client.login(MagicMock())
+
+        self.assertEqual(result["status"], "error")
+        self.assertNotIn(marker.decode(), result["message"])
+        client.data_manager.update_state.assert_called_once_with(last_login_error=result["message"])
+        self.assertEqual(client._login_status, client_module.LOGIN_IDLE)
+
     async def test_callback_error_stops_worker_and_cleans_new_auth(self):
         class FakeStdout:
             def __init__(self):
@@ -1831,6 +1854,23 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
         device.action_list["camera-stream-for-google-home-stop-stream"].method["siid"] = 3
         with self.assertRaisesRegex(client_module.MiHomeControlError, "schema_mismatch"):
             await client.set_camera_hls_stream("did", False, "摄像头")
+        client.api.run_action.assert_not_called()
+
+        del device.action_list["start-hls-stream"]
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "schema_mismatch"):
+            await client.set_camera_hls_stream("did", True, "摄像头")
+        client.api.run_action.assert_not_called()
+
+    async def test_queued_camera_action_stops_when_account_changes(self):
+        client, _device = self._camera_stream_client()
+        client._login_generation = 1
+        async with client._api_lock:
+            pending = asyncio.create_task(client.set_camera_hls_stream("did", True, "摄像头"))
+            await asyncio.sleep(0)
+            client._login_generation = 2
+
+        with self.assertRaisesRegex(client_module.MiHomeAuthError, "session_changed"):
+            await pending
         client.api.run_action.assert_not_called()
 
     async def test_generic_actions_do_not_inherit_hls_parameters(self):

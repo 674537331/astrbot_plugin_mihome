@@ -151,7 +151,7 @@ def main():
                 auth_file.unlink()
             except Exception:
                 pass
-        print(f"\n[WORKER_ERROR] 登录流程失败: {type(e).__name__}: {e}", flush=True)
+        print(f"\n[WORKER_ERROR] 登录流程失败: {type(e).__name__}", flush=True)
         sys.exit(1)
 
 

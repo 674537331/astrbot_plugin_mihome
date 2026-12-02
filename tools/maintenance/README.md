@@ -21,8 +21,8 @@ python tools/maintenance/check_project.py
 
 - 必需文件是否齐全；
 - Python 和 JSON 语法；
-- `metadata.yaml`、`requirements.txt` 与 `CHANGELOG.md` 的版本关系；
-- 依赖是否使用明确版本；
+- `metadata.yaml`、`main.py` 与 `CHANGELOG.md` 的插件版本是否一致；
+- `requirements.txt` 中是否固定了 `mijiaAPI` 版本；
 - 仓库中是否混入常见认证状态文件；
 - 前端 JavaScript 语法（系统可找到 `node` 时）。
 

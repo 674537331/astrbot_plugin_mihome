@@ -112,6 +112,7 @@ const state = {
   authStartPending: false,
   authPolling: false,
   authPollPending: false,
+  authLoggingOut: false,
   authRequestId: 0,
   authQrRevision: "",
   drawerRequestId: 0,
@@ -187,7 +188,7 @@ function setButtonLoading(button, loading) {
 
 function setLoginButtonsBusy(busy) {
   [$("#hero-login"), $("#account-login")].forEach((button) => {
-    setButtonLoading(button, busy);
+    setButtonLoading(button, busy || state.authLoggingOut);
   });
 }
 
@@ -570,7 +571,8 @@ function renderAuthPayload(payload = {}) {
 
 async function startLogin() {
   if (
-    state.authStarting
+    state.authLoggingOut
+    || state.authStarting
     || state.authStartPending
     || state.authPolling
     || isLoginRunning()
@@ -712,17 +714,18 @@ async function logout() {
     confirmLabel: "确认退出并清除",
     danger: true,
   });
-  if (!confirmed) return;
+  if (!confirmed || state.authLoggingOut) return;
 
   const button = $("#account-logout");
+  state.authLoggingOut = true;
+  setLoginButtonsBusy(true);
   setButtonLoading(button, true);
   try {
+    await apiPost(ENDPOINTS.authLogout, { confirm: "退出登录" });
     state.authRequestId += 1;
     clearAuthPoll();
     state.authStarting = false;
     state.authStartPending = false;
-    setLoginButtonsBusy(false);
-    await apiPost(ENDPOINTS.authLogout, { confirm: "退出登录" });
     state.authQrRevision = "";
     $("#auth-qr-image").removeAttribute("src");
     $("#auth-qr-image").hidden = true;
@@ -780,6 +783,8 @@ async function logout() {
   } catch (error) {
     showToast("退出失败", getErrorMessage(error), "error");
   } finally {
+    state.authLoggingOut = false;
+    setLoginButtonsBusy(state.authStarting || state.authStartPending || state.authPolling || isLoginRunning());
     setButtonLoading(button, false);
   }
 }
@@ -1204,6 +1209,7 @@ function formatServerMappingChanges(changes, fallback) {
 }
 
 async function reviewAndSaveMappings() {
+  if (state.authLoggingOut) return;
   if (!state.loaded.devices || !state.mappingRevision) {
     showToast("设备配置尚未载入", "请先刷新设备管理页面", "error");
     return;
@@ -1235,7 +1241,10 @@ async function reviewAndSaveMappings() {
 
   const mappings = collectMappings();
   const baseRevision = state.mappingRevision;
-  state.configGeneration += 1;
+  const configGeneration = ++state.configGeneration;
+  const dataGeneration = state.dataGeneration;
+  const isCurrent = () => configGeneration === state.configGeneration
+    && dataGeneration === state.dataGeneration;
   setMappingEditingDisabled(true);
   setMappingSaveLoading(true);
   try {
@@ -1243,6 +1252,7 @@ async function reviewAndSaveMappings() {
       mappings,
       revision: baseRevision,
     });
+    if (!isCurrent() || state.authLoggingOut) return;
     const previewRevision = text(preview && preview.revision).trim();
     if (!previewRevision) {
       throw new Error("后端未返回配置版本，请刷新后重试");
@@ -1254,13 +1264,14 @@ async function reviewAndSaveMappings() {
       summary: formatServerMappingChanges(preview && preview.changes, mappingSummary(changes)),
       confirmLabel: "确认保存",
     });
-    if (!confirmed) return;
+    if (!confirmed || !isCurrent() || state.authLoggingOut) return;
     setMappingSaveLoading(true);
     const saved = await apiPost(ENDPOINTS.deviceMappings, {
       mappings,
       revision: previewRevision,
       confirm: true,
     });
+    if (!isCurrent()) return;
     const nextMappingRevision = text(saved && saved.revision).trim();
     const nextToolRevision = text(saved && saved.tool_revision).trim();
     if (!nextMappingRevision || !nextToolRevision) {
@@ -1358,8 +1369,6 @@ async function setCameraStream(device, start) {
   const url = $("#camera-stream-url");
   setButtonLoading(button, true);
   otherButton.disabled = true;
-  url.value = "";
-  url.hidden = true;
   setText("#camera-stream-message", start ? "正在获取临时地址…" : "正在停止取流…");
   try {
     const payload = await apiPost(ENDPOINTS.cameraStream, {
@@ -1373,6 +1382,8 @@ async function setCameraStream(device, start) {
       url.hidden = false;
       setText("#camera-stream-message", "复制临时地址到支持 HLS 的播放器。");
     } else {
+      url.value = "";
+      url.hidden = true;
       setText("#camera-stream-message", "已停止取流。");
     }
   } catch (error) {
@@ -1427,29 +1438,31 @@ function normalizeStateEntries(payload) {
 }
 
 async function showDeviceStatus(device) {
-  if (!device || !device.alias.trim()) {
-    showToast("请先配置设备别名", "只读状态接口仅允许访问已映射设备", "warning");
+  const savedAlias = device ? text(state.originalMappings.get(device.did)?.alias).trim() : "";
+  if (!savedAlias) {
+    showToast("请先保存设备别名", "只读状态接口仅允许访问已映射设备", "warning");
     return;
   }
+  const savedDevice = { ...device, alias: savedAlias };
   const requestId = ++state.drawerRequestId;
   state.drawerPreviousFocus = document.activeElement;
   const layer = $("#device-detail-layer");
   layer.hidden = false;
   document.body.style.overflow = "hidden";
-  setText("#device-detail-title", device.alias);
+  setText("#device-detail-title", savedAlias);
   setText("#device-detail-subtitle", `${device.cloudName} · 实时只读状态`);
   $("#device-detail-loading").hidden = false;
   $("#device-detail-content").hidden = true;
   $("#device-detail-error").hidden = true;
   resetCameraStream();
   $("#camera-stream").hidden = !device.cameraHlsSupported;
-  $("#camera-stream-start").onclick = () => setCameraStream(device, true);
-  $("#camera-stream-stop").onclick = () => setCameraStream(device, false);
+  $("#camera-stream-start").onclick = () => setCameraStream(savedDevice, true);
+  $("#camera-stream-stop").onclick = () => setCameraStream(savedDevice, false);
   $(".device-drawer .icon-button").focus();
 
   const generation = state.dataGeneration;
   try {
-    const payload = await apiGet(ENDPOINTS.deviceStatus, { alias: device.alias.trim() });
+    const payload = await apiGet(ENDPOINTS.deviceStatus, { alias: savedAlias, did: device.did });
     if (
       generation !== state.dataGeneration
       || requestId !== state.drawerRequestId
@@ -1458,7 +1471,7 @@ async function showDeviceStatus(device) {
     const entries = normalizeStateEntries(payload);
     const meta = $("#device-detail-meta");
     meta.replaceChildren();
-    appendMeta(meta, "设备别名", device.alias);
+    appendMeta(meta, "设备别名", savedAlias);
     appendMeta(meta, "云端名称", device.cloudName);
     appendMeta(meta, "设备型号", device.model || "未知");
     appendMeta(meta, "读取时间", formatTime(root.updated_at ?? root.read_at ?? root.timestamp, "刚刚"));

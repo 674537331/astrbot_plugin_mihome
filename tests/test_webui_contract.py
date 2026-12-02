@@ -263,6 +263,42 @@ class WebAPIBehaviorTests(unittest.TestCase):
                 self.assertEqual(asyncio.run(handler())["status_code"], status)
         plugin.client.set_camera_hls_stream.assert_not_awaited()
 
+    def test_status_refuses_a_rebound_alias_before_reading_device(self):
+        api, plugin = self.build_api({"device_map": {"客厅灯": "device-b"}})
+        plugin._render_readonly_status_by_alias = AsyncMock(return_value="正常")
+        handler = self.web._safe_handler(api.get_readonly_device_status)
+
+        with patch.object(self.web.request, "query", {"alias": "客厅灯", "did": "device-a"}):
+            rejected = asyncio.run(handler())
+        self.assertEqual(rejected["status_code"], 409)
+        plugin._render_readonly_status_by_alias.assert_not_awaited()
+
+        with patch.object(self.web.request, "query", {"alias": "客厅灯", "did": "device-b"}):
+            accepted = asyncio.run(handler())
+        self.assertTrue(accepted["payload"]["ok"])
+        plugin._render_readonly_status_by_alias.assert_awaited_once_with("客厅灯", for_webui=True)
+
+    def test_diagnostics_can_exclude_cached_errors(self):
+        api, _ = self.build_api()
+        original = asyncio.run(api.get_diagnostics())
+        self.assertIn("recent_errors", {check["code"] for check in original["payload"]["checks"]})
+        self.set_request_payload({"include_cached_errors": False})
+        response = asyncio.run(api.run_diagnostics())
+        codes = {check["code"] for check in response["payload"]["checks"]}
+        self.assertNotIn("recent_errors", codes)
+
+    def test_handler_returns_distinct_authorization_errors(self):
+        for error, expected in (
+            ("session_changed", "会话已变更"),
+            ("login_required", "请先扫码登录"),
+            ("login_expired", "登录已失效"),
+        ):
+            with self.subTest(error=error):
+                handler = self.web._safe_handler(AsyncMock(side_effect=self.web.MiHomeAuthError(error)))
+                response = asyncio.run(handler())
+                self.assertEqual(response["status_code"], 401)
+                self.assertIn(expected, response["payload"]["error"])
+
     def test_camera_stream_returns_a_non_cacheable_address(self):
         api, plugin = self.build_api({"device_map": {"摄像头": "device-a"}})
         url = "https://cn01.livestreaming.io.mi.com/test.m3u8"
@@ -277,6 +313,24 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertEqual(response.payload, {"ok": True, "url": url})
         self.assertIn("no-store", response.headers["Cache-Control"])
         plugin.client.set_camera_hls_stream.assert_awaited_once_with("device-a", True, "摄像头")
+
+    def test_camera_stream_distinguishes_cloud_and_schema_failures(self):
+        api, plugin = self.build_api({"device_map": {"摄像头": "device-a"}})
+        handler = self.web._safe_handler(api.set_camera_stream)
+        self.set_request_payload({"alias": "摄像头", "did": "device-a", "start": True})
+
+        for error, status, message in (
+            ("camera_stream_schema_mismatch", 422, "未下发指令"),
+            ("camera_stream_invalid_url", 502, "请尝试停止取流"),
+            ("camera_stream_unconfirmed", 502, "云端未确认"),
+        ):
+            with self.subTest(error=error):
+                plugin.client.set_camera_hls_stream = AsyncMock(
+                    side_effect=self.web.MiHomeControlError(error),
+                )
+                response = asyncio.run(handler())
+                self.assertEqual(response["status_code"], status)
+                self.assertIn(message, response["payload"]["error"])
 
     def test_mapping_validation_accepts_multiple_aliases_for_one_did(self):
         api, _plugin = self.build_api()
@@ -458,6 +512,24 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertEqual(plugin.data_manager.load_count, 1)
         self.assertEqual(rows[0]["did"], "did-1")
         self.assertEqual(rows[0]["name"], "客厅灯")
+
+    def test_device_rows_keep_cached_shared_devices_after_partial_sync(self):
+        api, _plugin = self.build_api(
+            config={"device_map": {"共享灯": "shared-a", "空别名": "", "无设备": None}},
+            state={"did_to_name": {"own-a": "新名称", "shared-a": "共享灯"}},
+        )
+        api._device_snapshot = [
+            {"did": "own-a", "name": "旧名称", "isOnline": True},
+            {"did": "old-a", "name": "已移除"},
+        ]
+
+        rows = {row["did"]: row for row in api._cached_device_rows()}
+
+        self.assertEqual(set(rows), {"own-a", "shared-a"})
+        self.assertEqual(rows["own-a"]["name"], "新名称")
+        self.assertTrue(rows["own-a"]["online"])
+        self.assertIsNone(rows["shared-a"]["online"])
+        self.assertFalse(rows["shared-a"].get("missing_from_cloud", False))
 
     def test_status_endpoint_reuses_one_state_snapshot(self):
         api, plugin = self.build_api(
@@ -679,7 +751,7 @@ class WebAPIBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(response.headers["Pragma"], "no-cache")
 
-    def test_multiline_login_url_is_fully_hidden(self):
+    def test_login_url_can_be_extracted_from_split_worker_output(self):
         client = object.__new__(self.client_module.MiHomeClient)
         login_url = (
             "https://ak.account.xiaomi.com/longPolling/login?"
@@ -687,15 +759,14 @@ class WebAPIBehaviorTests(unittest.TestCase):
         )
         encoded = base64.urlsafe_b64encode(login_url.encode()).decode()
         split_at = len(encoded) // 2
-        redacted = client._redact_login_output(
+        extracted = client._extract_qr_url_from_buffer(
             "开始登录\n"
             f"{self.client_module.WORKER_QR_PAYLOAD_START}"
             f"{encoded[:split_at]}\n{encoded[split_at:]}"
             f"{self.client_module.WORKER_QR_PAYLOAD_END}\n"
             "DEBUG: worker stopped"
         )
-        self.assertEqual(redacted, "[米家登录输出已隐藏]")
-        self.assertNotIn("secret-ticket", redacted)
+        self.assertEqual(extracted, login_url)
 
     def test_worker_passes_direct_login_url_and_reuses_login_data(self):
         worker = load_login_worker_module()
@@ -1149,7 +1220,7 @@ class WebUIStaticContractTests(unittest.TestCase):
         self.assertIn('"qr_available": qr_available', backend)
         self.assertIn("known_qr_revision != qr_revision", backend)
         self.assertNotIn('"qr_url": qr_url', backend)
-        self.assertIn("self._extract_qr_url_from_buffer(raw)", client)
+        self.assertIn("self._extract_qr_url_from_buffer(full_buffer)", client)
         self.assertIn("[米家登录输出已隐藏]", client)
         self.assertIn('login_data.get("loginUrl")', worker)
         self.assertIn("complete_login(login_data)", worker)

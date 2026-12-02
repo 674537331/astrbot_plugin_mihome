@@ -134,7 +134,8 @@ def check_release_versions() -> Result:
         metadata = (ROOT / "metadata.yaml").read_text(encoding="utf-8")
         requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
         changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
+        main_tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
+    except (OSError, UnicodeError, SyntaxError) as exc:
         return Result("版本关系", "FAIL", str(exc))
 
     raw_version = metadata_value(metadata, "version")
@@ -143,6 +144,20 @@ def check_release_versions() -> Result:
     version = raw_version.removeprefix("v")
     if not SEMVER_RE.fullmatch(version):
         return Result("版本关系", "FAIL", f"插件版本不是 SemVer：{raw_version}")
+
+    runtime_versions = [
+        decorator.args[3].value
+        for node in main_tree.body
+        if isinstance(node, ast.ClassDef) and node.name == "MiHomeControlPlugin"
+        for decorator in node.decorator_list
+        if isinstance(decorator, ast.Call)
+        and isinstance(decorator.func, ast.Name)
+        and decorator.func.id == "register"
+        and len(decorator.args) >= 4
+        and isinstance(decorator.args[3], ast.Constant)
+    ]
+    if runtime_versions != [version]:
+        return Result("版本关系", "FAIL", "main.py 的注册版本与 metadata.yaml 不一致")
 
     mijia_version = pinned_requirement("mijiaAPI", requirements)
     if mijia_version is None:
@@ -153,7 +168,7 @@ def check_release_versions() -> Result:
         )
 
     changelog_patterns = (
-        rf"(?m)^##\s+\[?v?{re.escape(version)}\]?",
+        rf"(?m)^##\s+\[v?{re.escape(version)}\](?:\s|$)",
         rf"(?m)^#{{1,3}}\s+v?{re.escape(version)}(?:\s|$)",
     )
     if not any(re.search(pattern, changelog) for pattern in changelog_patterns):
@@ -170,52 +185,23 @@ def check_release_versions() -> Result:
     )
 
 
-def tracked_and_untracked_files() -> list[Path]:
-    git = shutil.which("git")
-    if git is None:
-        return [
-            path
-            for path in ROOT.rglob("*")
-            if path.is_file() and not is_skipped(path)
-        ]
-    process = subprocess.run(
-        [
-            git,
-            "ls-files",
-            "--cached",
-            "--others",
-            "--exclude-standard",
-            "-z",
-        ],
-        cwd=ROOT,
-        capture_output=True,
-        check=False,
-    )
-    if process.returncode != 0:
-        return []
-    return [
-        ROOT / entry.decode("utf-8", errors="replace")
-        for entry in process.stdout.split(b"\0")
-        if entry
-    ]
-
-
 def check_sensitive_artifacts() -> Result:
-    files = tracked_and_untracked_files()
-    if not files:
-        return Result("认证文件", "SKIP", "无法读取 Git 文件列表")
-    found = sorted(
-        relative(path)
-        for path in files
-        if path.name.lower() in SENSITIVE_FILENAMES
-    )
+    found = []
+    count = 0
+    for root, directories, files in os.walk(ROOT):
+        directories[:] = [name for name in directories if name not in SKIP_DIRS]
+        for filename in files:
+            count += 1
+            name = filename.lower()
+            if name in SENSITIVE_FILENAMES or re.fullmatch(r"state\.json\.corrupt-.+|\.state-.*\.tmp", name):
+                found.append(relative(Path(root) / filename))
     if found:
         return Result(
             "认证文件",
             "FAIL",
-            f"发现可能包含认证信息的文件：{', '.join(found)}",
+            f"发现可能包含认证信息的文件：{', '.join(sorted(found))}",
         )
-    return Result("认证文件", "PASS", f"已检查 {len(files)} 个候选文件")
+    return Result("认证文件", "PASS", f"已检查 {count} 个候选文件")
 
 
 def check_javascript(require_tool: bool) -> Result:

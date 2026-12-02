@@ -11,7 +11,7 @@ from astrbot.api import logger, AstrBotConfig
 
 from .data_manager import MiHomeDataManager
 from .control_tools import MiHomeControlTools, is_denied_device_action
-from .web_api import MiHomeWebAPI
+from .web_api import MiHomeWebAPI, WebAPIError
 from .mihome_client import (
     MiHomeClient,
     MiHomeAuthError,
@@ -121,7 +121,7 @@ CAMERA_HLS_COMMANDS = {
 CAMERA_HLS_MANAGEMENT_HINT = "请在米家管理 → 设备管理 → 状态中获取 HLS 地址或停止取流。"
 
 
-@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.2.0")
+@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.2.1")
 class MiHomeControlPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -148,7 +148,11 @@ class MiHomeControlPlugin(Star):
             parsed = json.loads(raw) if isinstance(raw, str) else raw
             if not isinstance(parsed, dict):
                 return {}
-            return {str(k).strip(): str(v).strip() for k, v in parsed.items() if str(k).strip()}
+            return {
+                str(k).strip(): str(v).strip()
+                for k, v in parsed.items()
+                if str(k).strip() and v is not None
+            }
         except Exception as e:
             logger.warning(
                 f"[MiHome] {key} 解析失败: {type(e).__name__}"
@@ -408,7 +412,9 @@ class MiHomeControlPlugin(Star):
 
         return None, "not_found"
 
-    async def _render_readonly_status_by_alias(self, alias: str) -> str:
+    async def _render_readonly_status_by_alias(
+        self, alias: str, *, for_webui: bool = False,
+    ) -> str:
         device_map = self._parse_device_map()
         category_map = self._parse_category_map()
         state = self.data_manager.load_state()
@@ -418,6 +424,8 @@ class MiHomeControlPlugin(Star):
             return "device_alias 不能为空。"
 
         if alias not in device_map:
+            if for_webui:
+                raise WebAPIError("无法找到已配置的设备别名。", 404)
             return (
                 f"未找到已配置别名：{alias}。\n"
                 f"请先调用 list_configured_mihome_aliases 查看当前可读取的设备别名，并使用其中一个精确别名。"
@@ -430,12 +438,14 @@ class MiHomeControlPlugin(Star):
         cloud_name = self._get_cloud_name_by_did(did, state)
 
         if effective_category == CATEGORY_NONE:
+            if for_webui:
+                raise WebAPIError("请先为该设备配置有效类别。", 422)
             return (
                 f"设备别名“{alias}”尚未配置有效设备类别，当前不开放给只读 LLM Tool。\n"
                 f"请先在 device_category_map 中为该别名配置明确类别后再读取。"
             )
 
-        if effective_category not in READONLY_ALLOWED_CATEGORIES:
+        if not for_webui and effective_category not in READONLY_ALLOWED_CATEGORIES:
             return (
                 f"设备别名“{alias}”所属类别为“{effective_category}”，当前不在只读 Tool 开放范围内。"
             )
@@ -445,13 +455,22 @@ class MiHomeControlPlugin(Star):
         value_display_map = get_device_value_display_map(model=model, category=effective_category)
 
         if not readable_keys:
+            if for_webui:
+                raise WebAPIError("当前设备没有可读取的状态模板。", 422)
             return (
                 f"设备别名“{alias}”当前没有预定义的可读状态模板，暂不支持通过只读 Tool 查询。"
             )
 
-        props_data = await self.client.get_device_props(did, readable_keys=readable_keys)
+        if for_webui:
+            props_data = await self.client.get_device_props(
+                did, readable_keys=readable_keys, raise_auth_errors=True,
+            )
+        else:
+            props_data = await self.client.get_device_props(did, readable_keys=readable_keys)
         error_msg = props_data.get("__error__")
         if error_msg:
+            if for_webui:
+                raise WebAPIError(f"读取设备实时状态失败：{error_msg}", 502)
             return (
                 f"读取设备“{alias}”实时状态失败：{error_msg}\n"
                 f"说明：该 Tool 不使用缓存，只读取当前实时状态。"
@@ -541,7 +560,7 @@ class MiHomeControlPlugin(Star):
         device_map = self._parse_device_map()
 
         try:
-            devs = await self.client.get_devices()
+            devs = await self.web_api.refresh_device_snapshot()
             if not devs:
                 yield event.plain_result("✅ 拉取成功，未发现可用设备。")
                 return
