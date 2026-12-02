@@ -226,7 +226,15 @@ CATEGORY_PROFILES = {
             "stream_status",
         ],
         "detail_actions": ["start-hls-stream", "stop-stream", "pop-up"],
-        "action_map": {},
+        "action_map": {
+            "开始取流": "start-hls-stream",
+            "启动取流": "start-hls-stream",
+            "取流": "start-hls-stream",
+            "停止取流": "stop-stream",
+            "停流": "stop-stream",
+            "云台复位": "pop-up",
+            "复位": "pop-up",
+        },
         "help_examples": {
             "夜视": ["开", "关"],
             "全彩夜视": ["开", "关"],
