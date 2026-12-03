@@ -1,0 +1,59 @@
+name: AstrBot 4.30.2 compatibility
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  compatibility:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        astrbot: ["4.29.4", "4.30.2"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install real AstrBot and plugin dependencies
+        run: python -m pip install "AstrBot==${{ matrix.astrbot }}" -r requirements.txt pytest
+      - name: Check dependency compatibility
+        run: python -m pip check
+      - name: Real host API and plugin import smoke test
+        env:
+          EXPECTED_ASTRBOT: ${{ matrix.astrbot }}
+        run: |
+          python - <<'PY'
+          import importlib
+          import importlib.metadata
+          import os
+          import sys
+          import types
+          from pathlib import Path
+
+          from astrbot.api.event import AstrMessageEvent, filter
+          from astrbot.api.star import Context, Star
+
+          assert importlib.metadata.version("AstrBot") == os.environ["EXPECTED_ASTRBOT"]
+          assert callable(filter.command)
+          assert callable(filter.llm_tool)
+          assert callable(Context.register_web_api)
+          package = types.ModuleType("plugin_under_test")
+          package.__path__ = [str(Path.cwd())]
+          sys.modules[package.__name__] = package
+          module = importlib.import_module("plugin_under_test.main")
+          assert any(
+              isinstance(value, type) and issubclass(value, Star)
+              and value is not Star and value.__module__ == module.__name__
+              for value in vars(module).values()
+          )
+          assert AstrMessageEvent is not None
+          PY
+      - name: Run offline plugin regression suite
+        run: python -m pytest -q
