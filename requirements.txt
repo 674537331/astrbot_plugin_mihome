@@ -1,5 +1,5 @@
-mijiaAPI==4.1.3
+mijiaAPI==5.0.0
 httpx[socks]==0.28.1
 qrcode==8.2
-# AstrBot 使用 MCP SDK 1.x，避免 mijiaAPI 的传递依赖升级至 2.x。
+# AstrBot 使用 MCP SDK 1.x；mijiaAPI 5 默认不安装可选 FastMCP。
 mcp<2

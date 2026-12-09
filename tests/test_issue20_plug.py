@@ -78,12 +78,13 @@ class PlugIntegrationTests(unittest.IsolatedAsyncioTestCase):
         client.api = types.SimpleNamespace(
             get_devices_list=MagicMock(return_value=[{
                 "did": "test-plug", "model": "cuco.plug.v3", "name": "米家智能插座3",
+                "spec_type": "urn:miot-spec-v2:device:outlet:0000A002:cuco-v3:1",
             }]),
             get_devices_prop=MagicMock(return_value=list(reversed(response))),
             set_devices_prop=MagicMock(return_value={"code": 0}),
             run_action=MagicMock(return_value={"code": 0}),
         )
-        client._load_or_fetch_device_spec = MagicMock(return_value=self.spec)
+        client._load_or_fetch_device_spec_v2 = MagicMock(return_value=self.spec)
         return client
 
     def build_plugin(self):

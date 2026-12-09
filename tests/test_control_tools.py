@@ -617,15 +617,19 @@ class ClientCompatibilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             auth_path = Path(temp_dir) / "auth.json"
             model = "example.switch.v1"
-            spec_path = Path(temp_dir) / f"{model}.json"
+            urn = "urn:miot-spec-v2:device:switch:0000A003:example-switch:1"
+            spec_path = Path(temp_dir) / client_module.miot_cache_filename(urn)
             spec_path.write_text(
                 json.dumps(
                     {
                         "name": "测试开关",
-                        "model": model,
+                        "version": 2,
+                        "spec_type": urn,
                         "properties": [
                             {
                                 "name": "on",
+                                "short_name": "on",
+                                "service": "switch",
                                 "description": "开关",
                                 "type": "bool",
                                 "rw": "rw",
@@ -650,6 +654,7 @@ class ClientCompatibilityTests(unittest.TestCase):
                             "did": "did-1",
                             "name": "客厅开关",
                             "model": model,
+                            "spec_type": urn,
                         }
                     ]
                 )
@@ -720,6 +725,16 @@ class ClientCompatibilityTests(unittest.TestCase):
             client._prepare_device_sync("did-1")
         client._load_or_fetch_device_spec.assert_not_called()
 
+    def test_missing_urn_fails_closed_even_if_model_is_known(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client.api = types.SimpleNamespace(get_devices_list=MagicMock(return_value=[{
+            "did": "did-1", "model": "example.light.v1",
+        }]))
+        client._load_or_fetch_device_spec_v2 = MagicMock()
+        with self.assertRaisesRegex(client_module.MiHomeClientError, "缺少规格 URN"):
+            client._prepare_device_sync("did-1")
+        client._load_or_fetch_device_spec_v2.assert_not_called()
+
     def test_v2_cache_rejects_wrong_urn_and_old_version(self):
         urn = "urn:miot-spec-v2:device:light:0000A001:example-light:1"
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -770,12 +785,13 @@ class ClientCompatibilityTests(unittest.TestCase):
                         "did": "owned-did",
                         "name": "自有设备",
                         "model": "example.switch.v1",
+                        "spec_type": "urn:miot-spec-v2:device:switch:0000A003:example-switch:1",
                     }
                 ]
             ),
             get_shared_devices_list=get_shared,
         )
-        client._load_or_fetch_device_spec = MagicMock(
+        client._load_or_fetch_device_spec_v2 = MagicMock(
             return_value={
                 "name": "测试设备",
                 "properties": [],
@@ -827,11 +843,12 @@ class ClientCompatibilityTests(unittest.TestCase):
                         "did": "did-1",
                         "name": "混合规格设备",
                         "model": "example.mixed.v1",
+                        "spec_type": "urn:miot-spec-v2:device:switch:0000A003:example-switch:1",
                     }
                 ]
             )
         )
-        client._load_or_fetch_device_spec = MagicMock(
+        client._load_or_fetch_device_spec_v2 = MagicMock(
             return_value={
                 "name": "混合规格设备",
                 "properties": [
@@ -867,6 +884,7 @@ class ClientCompatibilityTests(unittest.TestCase):
                 "did": f"did-{index}",
                 "name": f"设备 {index}",
                 "model": "example.switch.v1",
+                "spec_type": "urn:miot-spec-v2:device:switch:0000A003:example-switch:1",
             }
             for index in range(client_module.PREPARED_DEVICE_CACHE_MAX_SIZE + 1)
         ]
@@ -874,7 +892,7 @@ class ClientCompatibilityTests(unittest.TestCase):
         client.api = types.SimpleNamespace(
             get_devices_list=MagicMock(return_value=devices)
         )
-        client._load_or_fetch_device_spec = MagicMock(
+        client._load_or_fetch_device_spec_v2 = MagicMock(
             return_value={
                 "name": "测试开关",
                 "properties": [],
@@ -1957,11 +1975,12 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
                         "did": "shared-did",
                         "name": "共享空气净化器",
                         "model": "example.shared.airp",
+                        "spec_type": "urn:miot-spec-v2:device:air-purifier:0000A007:example-airp:1",
                     }
                 ]
             ),
         )
-        client._load_or_fetch_device_spec = MagicMock(
+        client._load_or_fetch_device_spec_v2 = MagicMock(
             return_value={
                 "name": "共享设备",
                 "properties": [
@@ -1985,8 +2004,8 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("on", capabilities["writable"])
         client.api.get_devices_list.assert_called_once_with()
         client.api.get_shared_devices_list.assert_called_once_with()
-        client._load_or_fetch_device_spec.assert_called_once_with(
-            "example.shared.airp"
+        client._load_or_fetch_device_spec_v2.assert_called_once_with(
+            "urn:miot-spec-v2:device:air-purifier:0000A007:example-airp:1"
         )
 
     async def test_read_timeout_has_stable_capability_and_status_diagnostic(self):

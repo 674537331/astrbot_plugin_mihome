@@ -57,7 +57,7 @@
 
 * AstrBot `>= 4.24.2`
 * Python `>= 3.10, < 4.0`
-* `mijiaAPI==4.1.3`
+* `mijiaAPI==5.0.0`
 * `httpx[socks]==0.28.1`
 * `qrcode==8.2`
 
