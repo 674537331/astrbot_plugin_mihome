@@ -860,6 +860,7 @@ function normalizeDevices(payload) {
         cameraHlsSupported: item.camera_hls_supported === true,
         alias: primary.alias,
         category: state.categories.includes(category) ? category : "无类别",
+        suggestedCategory: state.categories.includes(item.suggested_category) ? item.suggested_category : "无类别",
         legacyMappings,
         source: text(item.source ?? item.ownership).toLowerCase(),
         shared: bool(item.shared ?? item.is_shared, false) || text(item.source).toLowerCase() === "shared",
@@ -870,7 +871,7 @@ function normalizeDevices(payload) {
           ?? (item.profile_matched ? "型号画像已匹配" : ""),
         ).trim(),
         missingFromCloud: bool(item.missing_from_cloud, false),
-        online: item.online === undefined ? null : bool(item.online),
+        online: typeof item.online === "boolean" ? item.online : null,
       };
     });
 }
@@ -964,13 +965,16 @@ function createDeviceItem(device, duplicateAliases) {
   const tags = createElement("div", "device-tags");
   if (device.shared) tags.append(createElement("span", "mini-tag is-shared", "共享设备"));
   if (device.profile) tags.append(createElement("span", "mini-tag is-profile", device.profile));
+  if (device.suggestedCategory !== "无类别" && device.category === "无类别") {
+    tags.append(createElement("span", "mini-tag", "建议：" + device.suggestedCategory));
+  }
   if (device.legacyMappings.length) {
     const legacyTag = createElement("span", "mini-tag is-warning", `另保留 ${device.legacyMappings.length} 个旧别名`);
     legacyTag.title = device.legacyMappings.map((mapping) => mapping.alias).join("、");
     tags.append(legacyTag);
   }
   if (device.missingFromCloud) tags.append(createElement("span", "mini-tag is-warning", "当前云端列表未发现"));
-  if (device.online !== null) tags.append(createElement("span", "mini-tag", device.online ? "云端在线" : "状态未知"));
+  if (device.online !== null) tags.append(createElement("span", "mini-tag", device.online ? "云端在线" : "云端离线"));
   if (tags.childElementCount) name.append(tags);
   identity.append(avatar, name);
 
@@ -1026,11 +1030,16 @@ function renderDevices() {
       device.alias,
       device.did,
       device.model,
+      device.category,
+      device.suggestedCategory,
     ].some((value) => text(value).toLowerCase().includes(query));
     const matchesFilter = filter === "all"
       || (filter === "mapped" && device.alias.trim())
       || (filter === "unmapped" && !device.alias.trim())
-      || (filter === "shared" && device.shared);
+      || (filter === "shared" && device.shared)
+      || (filter === "online" && device.online === true)
+      || (filter === "offline" && device.online === false)
+      || (filter === "unknown" && device.online === null);
     return matchesQuery && matchesFilter;
   });
 
@@ -1115,6 +1124,7 @@ function updateConfigEditingState() {
   });
   $("#reset-mappings").disabled = disabled;
   $("#sync-devices").disabled = disabled;
+  $("#suggest-mappings").disabled = disabled;
   $("#review-mappings").disabled = disabled;
   [
     "#tool-readonly",
@@ -1299,6 +1309,35 @@ async function reviewAndSaveMappings() {
     setMappingEditingDisabled(false);
     setMappingSaveLoading(false);
   }
+}
+
+function suggestMappings() {
+  if (state.mappingSaving || state.toolSaving || state.deviceLoading || state.toolLoading) return;
+  const visibleDids = new Set($("#device-list [data-did]").map((node) => node.dataset.did));
+  const used = new Set();
+  state.devices.forEach((device) => {
+    [device.alias, ...device.legacyMappings.map((mapping) => mapping.alias)].forEach((alias) => {
+      if (alias.trim()) used.add(alias.trim());
+    });
+  });
+  // Skip duplicate names rather than selecting an arbitrary device.
+  const pending = state.devices.filter((device) => visibleDids.has(device.did)
+    && !device.alias.trim() && !device.missingFromCloud);
+  const counts = new Map();
+  state.devices.filter((device) => !device.alias.trim() && !device.missingFromCloud)
+    .forEach((device) => counts.set(device.cloudName, (counts.get(device.cloudName) || 0) + 1));
+  let added = 0;
+  pending.forEach((device) => {
+    const alias = device.cloudName.trim();
+    if (!alias || alias.length > 48 || /[\u0000-\u001f\u007f-\u009f]/.test(alias)
+        || used.has(alias) || counts.get(device.cloudName) !== 1) return;
+    device.alias = alias;
+    if (device.category === "无类别") device.category = device.suggestedCategory;
+    used.add(alias);
+    added += 1;
+  });
+  renderDevices();
+  showToast("已填充建议映射", added + " 台待确认保存；重名设备需手动配置。");
 }
 
 function resetMappings() {
@@ -2076,6 +2115,7 @@ function bindEvents() {
   $("#review-mappings").addEventListener("click", reviewAndSaveMappings);
   $("#save-device-mappings").addEventListener("click", reviewAndSaveMappings);
   $("#reset-mappings").addEventListener("click", resetMappings);
+  $("#suggest-mappings").addEventListener("click", suggestMappings);
   $("#save-tools").addEventListener("click", saveTools);
   $("#run-diagnostics").addEventListener("click", runDiagnostics);
   $("#device-search").addEventListener("input", renderDevices);
