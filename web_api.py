@@ -49,6 +49,38 @@ from .device_profiles import (
     resolve_effective_category,
 )
 from .mihome_client import MiHomeAuthError, MiHomeClientError, MiHomeControlError
+from ._miot_spec_v2 import SpecError, device_type
+
+# Display-only suggestions, never a permission grant.
+MIOT_CATEGORY_SUGGESTIONS = {
+    "air-conditioner": CATEGORY_AC,
+    "air-purifier": CATEGORY_PURIFIER,
+    "fan": CATEGORY_FAN,
+    "rice-cooker": CATEGORY_COOKER,
+    "air-fryer": CATEGORY_AIR_FRYER,
+    "temperature-humidity-sensor": CATEGORY_TH_SENSOR,
+    "body-fat-scale": CATEGORY_BODY_SCALE,
+    "vacuum": CATEGORY_VACUUM,
+    "water-heater": CATEGORY_WATER_HEATER,
+    "router": CATEGORY_ROUTER,
+    "speaker": CATEGORY_SPEAKER,
+    "switch": CATEGORY_SWITCH,
+    "outlet": CATEGORY_PLUG,
+    "door-sensor": CATEGORY_DOOR_SENSOR,
+    "gas-sensor": CATEGORY_GAS_SENSOR,
+    "camera": CATEGORY_CAMERA,
+}
+
+
+def suggest_category(model: str, spec_type: str) -> str:
+    profile_category = resolve_effective_category(model=model)
+    if profile_category != CATEGORY_NONE:
+        return profile_category
+    try:
+        return MIOT_CATEGORY_SUGGESTIONS.get(device_type(spec_type), CATEGORY_NONE)
+    except SpecError:
+        return CATEGORY_NONE
+
 
 PLUGIN_NAME = "astrbot_plugin_mihome"
 
@@ -612,6 +644,9 @@ class MiHomeWebAPI:
             state = self._data_manager.load_state()
         did_to_name = state.get("did_to_name", {})
         did_to_model = state.get("did_to_model", {})
+        did_to_spec_type = state.get("did_to_spec_type", {})
+        if not isinstance(did_to_spec_type, dict):
+            did_to_spec_type = {}
         if not isinstance(did_to_name, dict):
             did_to_name = {}
         if not isinstance(did_to_model, dict):
@@ -629,6 +664,7 @@ class MiHomeWebAPI:
                 "did": did,
                 "name": did_to_name.get(did, "未知设备"),
                 "model": did_to_model.get(did, ""),
+                "spec_type": did_to_spec_type.get(did, ""),
             }
             for did in all_dids
         ]
@@ -663,6 +699,7 @@ class MiHomeWebAPI:
             seen_dids.add(did)
             name = str(item.get("name") or "未知设备").strip() or "未知设备"
             model = str(item.get("model") or "").strip()
+            suggested_category = suggest_category(model, item.get("spec_type", ""))
             online = item.get("isOnline")
             if not isinstance(online, bool):
                 online = None
@@ -702,6 +739,7 @@ class MiHomeWebAPI:
                     "aliases": aliases,
                     "mappings": mappings,
                     "profile_matched": has_model_profile(model),
+                    "suggested_category": suggested_category,
                     "camera_hls_supported": model == CAMERA_HLS_MODEL,
                 }
             )
@@ -759,6 +797,7 @@ class MiHomeWebAPI:
                     "did": item.get("did"),
                     "name": item.get("name"),
                     "model": item.get("model"),
+                    "spec_type": item.get("spec_type"),
                     "isOnline": item.get("isOnline"),
                     "isShared": item.get(
                         "isShared",

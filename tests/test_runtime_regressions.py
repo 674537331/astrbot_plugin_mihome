@@ -146,6 +146,16 @@ class CloudDirectoryValidationTests(unittest.IsolatedAsyncioTestCase):
                     await client.get_devices()
                 self.assertEqual(state["did_to_model"], {"device": "cuco.plug.v3"})
 
+    async def test_urn_cache_is_updated_and_invalid_identity_removed(self):
+        urn = "urn:miot-spec-v2:device:outlet:0000A002:example-plug:1"
+        row = {"did": "device", "model": "cuco.plug.v3", "spec_type": urn}
+        client, state = self._client([row])
+        await client.get_devices()
+        self.assertEqual(state["did_to_spec_type"], {"device": urn})
+        row["spec_type"] = "invalid"
+        await client.get_devices()
+        self.assertEqual(state["did_to_spec_type"], {})
+
     async def test_malformed_scenes_do_not_erase_scene_cache(self):
         for response in (None, {}, {"error": "temporary failure"}):
             with self.subTest(response=response):

@@ -1286,6 +1286,7 @@ class MiHomeClient:
                 scene_cache_updated_at="",
                 did_to_name={},
                 did_to_model={},
+                did_to_spec_type={},
             )
             if state_cleared is False:
                 raise MiHomeClientError(
@@ -1507,6 +1508,7 @@ class MiHomeClient:
                 # A partial sync cannot prove cached shared devices disappeared.
                 previous_names = previous_state.get("did_to_name", {})
                 previous_models = previous_state.get("did_to_model", {})
+                previous_specs = previous_state.get("did_to_spec_type", {})
                 did_to_name = (
                     dict(previous_names)
                     if shared_error and isinstance(previous_names, dict) else {}
@@ -1515,17 +1517,27 @@ class MiHomeClient:
                     dict(previous_models)
                     if shared_error and isinstance(previous_models, dict) else {}
                 )
+                did_to_spec_type = (
+                    dict(previous_specs)
+                    if shared_error and isinstance(previous_specs, dict) else {}
+                )
                 for d in (own + shared):
                     if isinstance(d, dict) and d.get("did"):
                         did_str = str(d["did"]).strip()
                         merged[did_str] = d
                         did_to_name[did_str] = str(d.get("name", "未知设备")).strip() or "未知设备"
                         did_to_model[did_str] = str(d.get("model", "")).strip()
+                        # A live row without a valid URN must not inherit an old identity.
+                        try:
+                            did_to_spec_type[did_str] = validate_urn(d.get("spec_type"))
+                        except SpecError:
+                            did_to_spec_type.pop(did_str, None)
 
                 state_updates = dict(
                     last_shared_error=shared_error,
                     did_to_name=did_to_name,
                     did_to_model=did_to_model,
+                    did_to_spec_type=did_to_spec_type,
                 )
                 previous_login_error = str(
                     previous_state.get(

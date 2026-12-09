@@ -1269,6 +1269,7 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
             last_shared_error="",
             did_to_name={},
             did_to_model={},
+            did_to_spec_type={},
         )
 
         client.data_manager.update_state.reset_mock()
@@ -1280,6 +1281,7 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
             last_shared_error="",
             did_to_name={},
             did_to_model={},
+            did_to_spec_type={},
         )
 
     async def test_scene_requires_explicit_true_result(self):

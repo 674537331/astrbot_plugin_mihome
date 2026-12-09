@@ -499,6 +499,19 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertNotIn("pass-secret", redacted)
         self.assertIn("已隐藏", redacted)
 
+    def test_spec_type_suggestions_do_not_change_configured_mapping(self):
+        urn = "urn:miot-spec-v2:device:outlet:0000A002:example-plug:1"
+        api, plugin = self.build_api(state={
+            "did_to_name": {"did-1": "插座"},
+            "did_to_model": {"did-1": "unknown.plug"},
+            "did_to_spec_type": {"did-1": urn},
+        })
+        row = api._cached_device_rows()[0]
+        self.assertEqual(row["suggested_category"], "插座类别")
+        self.assertFalse(row["configured"])
+        self.assertEqual(row["mappings"], [])
+        self.assertFalse(row["profile_matched"])
+
     def test_cached_device_rows_reuses_one_state_snapshot(self):
         api, plugin = self.build_api(
             state={
@@ -690,7 +703,7 @@ class WebAPIBehaviorTests(unittest.TestCase):
 
         self.assertEqual(
             set(snapshot[0]),
-            {"did", "name", "model", "isOnline", "isShared"},
+            {"did", "name", "model", "spec_type", "isOnline", "isShared"},
         )
         self.assertTrue(snapshot[0]["isShared"])
 
