@@ -70,7 +70,7 @@ except ImportError:
 from .data_manager import MiHomeDataManager  # noqa: E402
 from .device_profiles import CAMERA_HLS_MODEL, get_model_profile  # noqa: E402
 from ._miot_spec_v2 import (  # noqa: E402
-    SpecError, cache_filename as miot_cache_filename, validate_urn,
+    SpecError, cache_filename as miot_cache_filename, service_qualified_aliases, validate_urn,
 )
 
 LOGIN_IDLE = "idle"
@@ -985,6 +985,16 @@ class MiHomeClient:
                 )
             device.action_list[action_name] = action_obj
 
+        if spec.get("version") == 2:
+            # Restore service-qualified legacy names without selecting an
+            # arbitrary bare name where the new spec contains duplicates.
+            for field, lookup in (("properties", device.prop_list), ("actions", device.action_list)):
+                for alias, canonical in service_qualified_aliases(spec[field]).items():
+                    if canonical in lookup:
+                        lookup.setdefault(alias, lookup[canonical])
+                        if field == "properties":
+                            lookup.setdefault(alias.replace("-", "_"), lookup[canonical])
+
         if skipped_properties or skipped_actions:
             logger.warning(
                 "[MiHome] 设备规格包含不兼容项，已跳过: "
@@ -1874,12 +1884,20 @@ class MiHomeClient:
     ) -> bool:
         return await self.set_property(did, "on", is_on, device_name)
 
+    @staticmethod
+    def _check_expected_device(device: Any, expected_model: str | None) -> None:
+        if expected_model is not None and (
+            not expected_model or getattr(device, "model", None) != expected_model
+        ):
+            raise MiHomeControlError("device_model_changed")
+
     async def set_property(
         self,
         did: str,
         prop: str,
         value: Any,
         device_name: str = "",
+        *, expected_model: str | None = None,
     ) -> bool:
         self._check_idle()
         self._check_api()
@@ -1895,6 +1913,7 @@ class MiHomeClient:
                     warn_after=15.0,
                     operation="准备属性控制",
                 )
+                self._check_expected_device(device, expected_model)
                 method = self._build_property_method(
                     device,
                     did,
@@ -1918,6 +1937,7 @@ class MiHomeClient:
         did: str,
         action: str,
         device_name: str = "",
+        *, expected_model: str | None = None,
     ) -> bool:
         self._check_idle()
         self._check_api()
@@ -1933,6 +1953,7 @@ class MiHomeClient:
                     warn_after=15.0,
                     operation="准备动作控制",
                 )
+                self._check_expected_device(device, expected_model)
                 method = self._build_action_method(device, did, action)
                 response = await self._run_sync_call(
                     self.api.run_action,
@@ -1952,6 +1973,7 @@ class MiHomeClient:
         action: str,
         in_params: List[Dict[str, Any]],
         device_name: str = "",
+        *, expected_model: str | None = None,
     ) -> bool:
         """按 MIoT ``in`` 数组执行已验证过参数结构的动作。"""
 
@@ -1969,6 +1991,7 @@ class MiHomeClient:
                     warn_after=15.0,
                     operation="准备带参动作",
                 )
+                self._check_expected_device(device, expected_model)
                 method = self._build_action_method(device, did, action)
                 method["in"] = in_params
                 response = await self._run_sync_call(

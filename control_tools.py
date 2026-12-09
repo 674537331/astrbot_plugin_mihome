@@ -516,6 +516,8 @@ class MiHomeControlTools:
             return "米家登录已失效，请管理员重新登录。"
         if isinstance(error, MiHomeControlError):
             reason = str(error)
+            if reason == "device_model_changed":
+                return "设备当前型号与已授权画像不一致，请重新同步并核查白名单。"
             if reason == "device_not_found":
                 return "米家云端找不到该设备。"
             if reason == "device_directory_error":
@@ -604,6 +606,7 @@ class MiHomeControlTools:
                         item["property"],
                         item["value"],
                         device["alias"],
+                        expected_model=device["model"],
                     )
                     results.append(
                         {
@@ -780,12 +783,14 @@ class MiHomeControlTools:
                         cloud_action,
                         in_params,
                         device["alias"],
+                        expected_model=device["model"],
                     )
                 else:
                     confirmed = await self.plugin.client.run_action(
                         device["did"],
                         cloud_action,
                         device["alias"],
+                        expected_model=device["model"],
                     )
                 action_name = reverse_actions.get(cloud_action, cloud_action)
                 if confirmed is False:

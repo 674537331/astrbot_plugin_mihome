@@ -725,6 +725,15 @@ class ClientCompatibilityTests(unittest.TestCase):
             client._prepare_device_sync("did-1")
         client._load_or_fetch_device_spec.assert_not_called()
 
+    def test_expected_model_guard_rejects_stale_profile(self):
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "device_model_changed"):
+            client_module.MiHomeClient._check_expected_device(
+                types.SimpleNamespace(model="different.device"), "expected.device"
+            )
+        client_module.MiHomeClient._check_expected_device(
+            types.SimpleNamespace(model="expected.device"), "expected.device"
+        )
+
     def test_missing_urn_fails_closed_even_if_model_is_known(self):
         client = object.__new__(client_module.MiHomeClient)
         client.api = types.SimpleNamespace(get_devices_list=MagicMock(return_value=[{

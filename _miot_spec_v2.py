@@ -172,3 +172,19 @@ def resolve_member(rows: list[dict], name: str, *, expected_method: dict | None 
     if len(matches) != 1:
         raise SpecError("Missing or ambiguous specification member")
     return matches[0]
+
+
+def service_qualified_aliases(rows: list[dict]) -> dict[str, str]:
+    """Recover legacy service-prefixed names only when uniquely resolvable.
+
+    The ambiguous bare short name stays unavailable. Never overwrite a
+    canonical key, including a real short name that happens to look prefixed.
+    """
+    canonical = {row["name"] for row in rows}
+    qualified = Counter(f"{row['service']}-{row['short_name']}" for row in rows)
+    return {
+        key: row["name"]
+        for row in rows
+        if (key := f"{row['service']}-{row['short_name']}") not in canonical
+        and qualified[key] == 1
+    }

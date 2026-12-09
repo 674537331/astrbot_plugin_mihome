@@ -66,6 +66,13 @@ class MiotV2Tests(unittest.TestCase):
         with self.assertRaises(adapter.SpecError):
             adapter.resolve_member(rows, "on", expected_method={"siid": 4, "piid": 1})
 
+    def test_service_qualified_aliases_do_not_restore_ambiguous_bare_name(self):
+        rows = adapter.normalize_spec(URN, fixture())["properties"]
+        aliases = adapter.service_qualified_aliases(rows)
+        self.assertEqual(aliases["light-on"], "on-2")
+        self.assertEqual(aliases["indicator-light-on"], "on-3")
+        self.assertNotIn("on", aliases)
+
     def test_duplicate_ids_are_rejected(self):
         document = fixture()
         document["services"][1]["properties"][1]["iid"] = 1
