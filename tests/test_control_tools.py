@@ -685,6 +685,52 @@ class ClientCompatibilityTests(unittest.TestCase):
             self.assertIsNot(refreshed_device, device)
             self.assertEqual(client.api.get_devices_list.call_count, 2)
 
+    def test_prepare_device_with_urn_uses_v2_cache_and_preserves_unit(self):
+        urn = "urn:miot-spec-v2:device:light:0000A001:example-light:1"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            spec_path = root / client_module.miot_cache_filename(urn)
+            spec_path.write_text(json.dumps({
+                "version": 2, "spec_type": urn, "name": "灯",
+                "properties": [{
+                    "name": "brightness", "short_name": "brightness", "service": "light",
+                    "description": "亮度", "type": "uint", "rw": "rw", "range": [1, 100, 1],
+                    "value-list": None, "unit": "percentage", "method": {"siid": 2, "piid": 1},
+                }], "actions": [],
+            }), encoding="utf-8")
+            client = object.__new__(client_module.MiHomeClient)
+            client.data_manager = MagicMock()
+            client.data_manager.get_auth_path.return_value = str(root / "auth.json")
+            client.api = types.SimpleNamespace(get_devices_list=MagicMock(return_value=[{
+                "did": "did-1", "model": "example.light.v1", "spec_type": urn,
+            }]))
+            client._load_or_fetch_device_spec = MagicMock(side_effect=AssertionError("legacy fallback"))
+            with patch.object(client_module.subprocess, "run", side_effect=AssertionError("cache miss")):
+                device = client._prepare_device_sync("did-1")
+            self.assertEqual(device.spec_type, urn)
+            self.assertEqual(device.prop_list["brightness"].unit, "percentage")
+
+    def test_invalid_urn_never_falls_back_to_model(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client.api = types.SimpleNamespace(get_devices_list=MagicMock(return_value=[{
+            "did": "did-1", "model": "example.light.v1", "spec_type": "../auth.json",
+        }]))
+        client._load_or_fetch_device_spec = MagicMock(side_effect=AssertionError("unsafe fallback"))
+        with self.assertRaisesRegex(client_module.MiHomeClientError, "URN"):
+            client._prepare_device_sync("did-1")
+        client._load_or_fetch_device_spec.assert_not_called()
+
+    def test_v2_cache_rejects_wrong_urn_and_old_version(self):
+        urn = "urn:miot-spec-v2:device:light:0000A001:example-light:1"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            path = Path(temp_dir) / "spec.json"
+            for spec in (
+                {"version": 1, "spec_type": urn, "properties": [], "actions": []},
+                {"version": 2, "spec_type": urn + ":other", "properties": [], "actions": []},
+            ):
+                path.write_text(json.dumps(spec), encoding="utf-8")
+                self.assertIsNone(client_module.MiHomeClient._read_spec_v2_cache(path, urn))
+
     def test_incompatible_spec_cache_is_ignored(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             cache_path = Path(temp_dir) / "broken.json"

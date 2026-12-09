@@ -69,12 +69,17 @@ except ImportError:
 
 from .data_manager import MiHomeDataManager  # noqa: E402
 from .device_profiles import CAMERA_HLS_MODEL, get_model_profile  # noqa: E402
+from ._miot_spec_v2 import (  # noqa: E402
+    SpecError, cache_filename as miot_cache_filename, validate_urn,
+)
 
 LOGIN_IDLE = "idle"
 LOGIN_RUNNING = "running"
 HTTP_REQUEST_TIMEOUT = (8.0, 20.0)
 LOGIN_PROCESS_STOP_TIMEOUT = 5.0
 SPEC_FETCH_TIMEOUT = 25.0
+SPEC_V2_CACHE_TTL = 7 * 24 * 3600
+SPEC_V2_MAX_CACHE_BYTES = 8 * 1024 * 1024
 PREPARED_DEVICE_CACHE_TTL = 60.0
 PREPARED_DEVICE_CACHE_MAX_SIZE = 64
 DEVICE_MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,159}")
@@ -832,6 +837,79 @@ class MiHomeClient:
         except OSError as exc:
             raise MiHomeClientError("设备规格缓存写入失败") from exc
 
+    @classmethod
+    def _read_spec_v2_cache(cls, path: Path, urn: str) -> Optional[Dict[str, Any]]:
+        if path.is_symlink():
+            raise MiHomeClientError("设备规格缓存路径类型异常")
+        if not path.exists():
+            return None
+        if not path.is_file():
+            raise MiHomeClientError("设备规格缓存路径类型异常")
+        try:
+            stat = path.stat()
+            age = time.time() - stat.st_mtime
+            if stat.st_size > SPEC_V2_MAX_CACHE_BYTES or age < 0 or age > SPEC_V2_CACHE_TTL:
+                return None
+            spec = cls._read_device_spec_cache(path)
+        except OSError:
+            return None
+        if spec is None or spec.get("version") != 2 or spec.get("spec_type") != urn:
+            return None
+        for key, iid_key in (("properties", "piid"), ("actions", "aiid")):
+            rows = spec[key]
+            names = [row["name"] for row in rows]
+            methods = [(row["method"]["siid"], row["method"][iid_key]) for row in rows]
+            if (any(not isinstance(name, str) for name in names)
+                    or len(set(names)) != len(names)
+                    or len(set(methods)) != len(methods)
+                    or any(siid <= 0 or iid <= 0 for siid, iid in methods)):
+                return None
+            if any(not isinstance(row.get("service"), str)
+                   or not isinstance(row.get("short_name"), str) for row in rows):
+                return None
+        return spec
+
+    def _load_or_fetch_device_spec_v2(self, urn: str) -> Dict[str, Any]:
+        """Fetch only the cloud-provided full URN; retain legacy caches for rollback."""
+        try:
+            urn = validate_urn(urn)
+        except SpecError as exc:
+            raise MiHomeClientError("设备规格 URN 无效") from exc
+        cache_dir = Path(self.data_manager.get_auth_path()).parent
+        if cache_dir.is_symlink() or not cache_dir.is_dir():
+            raise MiHomeClientError("设备规格缓存目录类型异常")
+        filename = miot_cache_filename(urn)
+        cache_path = cache_dir / filename
+        cached = self._read_spec_v2_cache(cache_path, urn)
+        if cached is not None:
+            return cached
+        worker = Path(__file__).with_name("_spec_worker_v2.py")
+        creation_flags = (
+            subprocess.CREATE_NO_WINDOW
+            if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW") else 0
+        )
+        try:
+            with tempfile.TemporaryDirectory(prefix=".miot-v2-", dir=cache_dir) as temp_dir:
+                completed = subprocess.run(
+                    [sys.executable, "-u", str(worker), urn, temp_dir],
+                    capture_output=True, text=True, encoding="utf-8", errors="replace",
+                    timeout=SPEC_FETCH_TIMEOUT, check=False, creationflags=creation_flags,
+                )
+                if completed.returncode != 0:
+                    raise MiHomeClientError("设备规格获取失败，请稍后重试")
+                candidate = Path(temp_dir) / filename
+                spec = self._read_spec_v2_cache(candidate, urn)
+                if spec is None:
+                    raise MiHomeClientError("设备规格返回内容无效")
+                candidate.chmod(0o600)
+                os.replace(candidate, cache_path)
+                cache_path.chmod(0o600)
+                return spec
+        except subprocess.TimeoutExpired as exc:
+            raise MiHomeClientError("设备规格获取超时，请稍后重试") from exc
+        except OSError as exc:
+            raise MiHomeClientError("设备规格缓存写入失败") from exc
+
     @staticmethod
     def _read_device_directory(
         getter: Callable[[], Any],
@@ -904,12 +982,19 @@ class MiHomeClient:
 
         device_row = matches[0]
         model = str(device_row.get("model", "")).strip()
-        spec = self._load_or_fetch_device_spec(model)
+        raw_urn = device_row.get("spec_type")
+        # Transition stage: only a missing URN uses the pinned legacy worker.
+        # An invalid or mismatched URN must never trigger model-based fallback.
+        if raw_urn is None or raw_urn == "":
+            spec = self._load_or_fetch_device_spec(model)
+        else:
+            spec = self._load_or_fetch_device_spec_v2(raw_urn)
 
         device = object.__new__(mijiaDevice)
         device.api = self.api
         device.did = str(did)
         device.model = model
+        device.spec_type = spec.get("spec_type", "")
         device.name = (
             str(device_row.get("name", "")).strip()
             or str(spec.get("name", "")).strip()
@@ -922,6 +1007,8 @@ class MiHomeClient:
                 continue
             try:
                 prop_obj = DevProp(prop)
+                if spec.get("version") == 2:
+                    prop_obj.unit = prop.get("unit")
             except (KeyError, TypeError, ValueError) as exc:
                 skipped_properties += 1
                 logger.debug(
