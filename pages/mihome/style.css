@@ -875,3 +875,9 @@ svg { display: block; fill: currentColor; }
 .extra-capability { display: grid; gap: 4px; padding: 9px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
 .extra-capability small { font-size: 11px; color: var(--text-secondary); }
 #device-snapshot-results:not(:empty) { margin-top: 12px; padding: 10px; border: 1px dashed var(--line); border-radius: 10px; }
+
+.extra-form { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0; }
+.extra-form label, .speaker-input-label { display: grid; gap: 5px; min-width: 0; color: var(--text-secondary); font-size: 12px; }
+.extra-form select, .speaker-input-label textarea { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--text-primary); background: var(--surface); font: inherit; }
+.speaker-input-label { margin: 12px 0; }
+.speaker-input-label textarea { resize: vertical; }

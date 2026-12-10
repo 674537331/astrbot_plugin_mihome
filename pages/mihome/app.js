@@ -30,6 +30,9 @@ const ENDPOINTS = Object.freeze({
   deviceSpec: "devices/spec",
   refreshSpec: "devices/spec/refresh",
   deviceSnapshot: "devices/snapshot",
+  deviceStatistics: "devices/statistics",
+  speakerSettings: "devices/speaker/settings",
+  speakerBroadcast: "devices/speaker/broadcast",
   cameraStream: "devices/camera/stream",
   scenes: "scenes",
   scenesSync: "scenes/sync",
@@ -1513,12 +1516,15 @@ function renderDeviceSpec(spec) {
 
 function bindDeviceExtras(device, requestId, generation) {
   const current = () => requestId === state.drawerRequestId && generation === state.dataGeneration;
-  const buttons = ["#device-spec-load", "#device-spec-refresh", "#device-snapshot-load"].map((id) => $(id));
+  const buttons = ["#device-spec-load", "#device-spec-refresh", "#device-snapshot-load", "#device-history-load", "#speaker-settings-load", "#speaker-authorize", "#speaker-send"].map((id) => $(id));
+  let busy = false;
+  let speaker = null;
   $("#device-spec-results").replaceChildren();
   $("#device-snapshot-results").replaceChildren();
   setText("#device-extra-message", "");
   const run = async (button, handler) => {
-    if (buttons.some((item) => item.disabled)) return;
+    if (busy || button.disabled || !current()) return;
+    busy = true;
     buttons.forEach((item) => { item.disabled = true; });
     setButtonLoading(button, true);
     setText("#device-extra-message", "正在读取…");
@@ -1530,12 +1536,47 @@ function bindDeviceExtras(device, requestId, generation) {
     } finally {
       if (current()) {
         setButtonLoading(button, false);
-        buttons.forEach((item) => { item.disabled = false; });
+        busy = false;
+        updateExtraButtons();
       }
     }
   };
   const target = { alias: device.alias, did: device.did };
+  function updateExtraButtons() {
+    buttons.forEach((button) => { button.disabled = busy; });
+    buttons[5].disabled = busy || !speaker?.supported || !speaker?.revision;
+    buttons[6].disabled = busy || !speaker?.authorized || !speaker?.supported;
+  }
+  function updateSpeaker(payload) {
+    speaker = payload;
+    setText("#speaker-authorization", payload.authorized ? "已授权（仅管理员）" : payload.supported ? "未授权" : "当前型号不受支持");
+    setText("#speaker-authorize", payload.authorized ? "撤销播报授权" : "授权独立播报");
+    updateExtraButtons();
+  }
   buttons.forEach((button) => setButtonLoading(button, false));
+  $("#device-history-results").replaceChildren();
+  $("#speaker-text").value = "";
+  $("#speaker-panel").hidden = device.model !== "xiaomi.wifispeaker.oh2p";
+  setText("#speaker-authorization", "请先读取当前授权");
+  setText("#speaker-authorize", "授权独立播报");
+  setText("#speaker-result", "");
+  const source = $("#device-history-source");
+  const days = $("#device-history-days");
+  source.value = "observed";
+  source.querySelector('option[value="cloud"]').disabled = device.model !== "lumi.acpartner.mcn04";
+  const updateDays = () => {
+    days.replaceChildren();
+    const options = source.value === "cloud" ? [30, 90, 180] : [1, 7, 30];
+    options.forEach((day) => {
+      const option = createElement("option", "", "最近 " + day + " 天");
+      option.value = String(day);
+      days.append(option);
+    });
+    $("#device-history-results").replaceChildren();
+  };
+  source.onchange = updateDays;
+  updateDays();
+  updateExtraButtons();
   buttons[0].onclick = () => run(buttons[0], async () => {
     const result = await apiGet(ENDPOINTS.deviceSpec, target);
     if (current()) renderDeviceSpec(result.spec || {});
@@ -1555,6 +1596,66 @@ function bindDeviceExtras(device, requestId, generation) {
       row.append(createElement("strong", "", redact(key)), createElement("small", "", redact(value)));
       panel.append(row);
     });
+  });
+  buttons[3].onclick = () => run(buttons[3], async () => {
+    const result = await apiGet(ENDPOINTS.deviceStatistics, {
+      ...target, source: source.value, days: days.value,
+    });
+    if (!current()) return;
+    const panel = $("#device-history-results");
+    const notice = result.source === "cloud"
+      ? (result.notice || "云端月度统计")
+      : "本次运行实际读取的观测值，无后台采集；不是完整的历史曲线。";
+    panel.replaceChildren(createElement("p", "extra-note", notice));
+    const rows = Array.isArray(result.points) ? result.points : [];
+    if (!rows.length) panel.append(createElement("p", "extra-note", "所选范围暂无数据。"));
+    rows.slice().reverse().forEach((point) => {
+      const stamp = new Date(Number(point.timestamp) * 1000);
+      if (Number.isNaN(stamp.getTime())) return;
+      const row = createElement("div", "extra-capability");
+      const value = result.source === "cloud"
+        ? text(point.value) + (result.unit ? " " + result.unit : "（原始值）")
+        : Object.entries(point.values || {}).map(([key, val]) => redact(key) + ": " + redact(val)).join(" · ");
+      row.append(createElement("strong", "", formatTime(stamp.toISOString())),
+        createElement("small", "", value));
+      panel.append(row);
+    });
+  });
+  buttons[4].onclick = () => run(buttons[4], async () => {
+    const result = await apiGet(ENDPOINTS.speakerSettings, target);
+    if (current()) updateSpeaker(result);
+  });
+  buttons[5].onclick = () => run(buttons[5], async () => {
+    if (!speaker?.revision || !speaker?.supported) return;
+    const authorized = !speaker.authorized;
+    const confirmed = await openDialog({
+      title: authorized ? "授权小爱音箱独立播报？" : "撤销独立播报授权？",
+      message: authorized
+        ? "授权后，AstrBot 管理员和已登录管理页面可以让这台音箱朗读指定纯文本。不会授权语音控制指令。"
+        : "撤销新增独立播报入口的授权；旧版设备控制 Tool 的原有授权不变。",
+      confirmLabel: authorized ? "确认授权" : "确认撤销",
+      danger: authorized,
+    });
+    if (!confirmed || !current()) return;
+    const result = await apiPost(ENDPOINTS.speakerSettings, {
+      ...target, authorized, revision: speaker.revision, confirm: true,
+    });
+    if (current()) updateSpeaker(result);
+  });
+  buttons[6].onclick = () => run(buttons[6], async () => {
+    const input = $("#speaker-text");
+    const message = input.value.trim();
+    if (!speaker?.authorized || !message || message.length > 500) throw new Error("请填写 1–500 字纯文本并先授权。");
+    const confirmed = await openDialog({
+      title: "确认音箱播报？",
+      message: "这会向真实设备发送朗读请求。请确认现场人员可以听到播报内容。",
+      confirmLabel: "发送播报",
+    });
+    if (!confirmed || !current()) return;
+    const result = await apiPost(ENDPOINTS.speakerBroadcast, {...target, text: message});
+    if (!current()) return;
+    input.value = "";
+    setText("#speaker-result", result.confirmed ? "云端已确认播报请求。" : "云端已接收，实际播报结果未确认。");
   });
 }
 
