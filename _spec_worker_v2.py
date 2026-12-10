@@ -12,7 +12,7 @@ from pathlib import Path
 
 import httpx
 
-from _miot_spec_v2 import SPEC_URL, cache_filename, normalize_spec, validate_urn
+from _miot_spec_v2 import SPEC_URL, cache_filename, normalize_spec, validate_spec, validate_urn
 
 MAX_SPEC_BYTES = 4 * 1024 * 1024
 SPEC_FETCH_TIMEOUT = 15.0
@@ -41,8 +41,7 @@ def write_spec(urn: str, directory: Path, spec: dict) -> Path:
     urn = validate_urn(urn)
     if directory.is_symlink() or not directory.is_dir():
         raise ValueError("Invalid temporary cache directory")
-    if spec.get("spec_type") != urn or spec.get("version") != 2:
-        raise ValueError("Invalid specification identity")
+    validate_spec(spec, urn)
     target = directory / cache_filename(urn)
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
     fd = os.open(target, flags, 0o600)

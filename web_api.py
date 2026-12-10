@@ -48,8 +48,9 @@ from .device_profiles import (
     has_model_profile,
     resolve_effective_category,
 )
-from .mihome_client import MiHomeAuthError, MiHomeClientError, MiHomeControlError
-from ._miot_spec_v2 import SpecError, device_type
+from .control_tools import control_tool_settings, scene_tool_settings
+from .mihome_client import MiHomeAuthError, MiHomeClientError, MiHomeControlError, MiHomeSpecError
+from ._miot_spec_v2 import SpecError, device_type, validate_urn
 from .speaker_policy import SPEAKER_MODEL, MAX_BROADCAST_DEVICES, speaker_settings, speaker_allowed, validate_broadcast
 from .statistics_policy import LOCAL_DAYS, CLOUD_DAYS
 
@@ -60,9 +61,11 @@ MIOT_CATEGORY_SUGGESTIONS = {
     "air-purifier": CATEGORY_PURIFIER,
     "fan": CATEGORY_FAN,
     "rice-cooker": CATEGORY_COOKER,
+    "multifunction-cooking-pot": CATEGORY_COOKER,
     "air-fryer": CATEGORY_AIR_FRYER,
     "temperature-humidity-sensor": CATEGORY_TH_SENSOR,
     "body-fat-scale": CATEGORY_BODY_SCALE,
+    "scale": CATEGORY_BODY_SCALE,
     "vacuum": CATEGORY_VACUUM,
     "vacuum-cleaner": CATEGORY_VACUUM,
     "water-heater": CATEGORY_WATER_HEATER,
@@ -71,6 +74,7 @@ MIOT_CATEGORY_SUGGESTIONS = {
     "switch": CATEGORY_SWITCH,
     "outlet": CATEGORY_PLUG,
     "door-sensor": CATEGORY_DOOR_SENSOR,
+    "magnet-sensor": CATEGORY_DOOR_SENSOR,
     "gas-sensor": CATEGORY_GAS_SENSOR,
     "camera": CATEGORY_CAMERA,
 }
@@ -326,6 +330,8 @@ def _safe_handler(
                 },
                 status_code=401,
             )
+        except MiHomeSpecError as exc:
+            return json_response({"ok": False, "error": _redact_text(exc)}, status_code=422)
         except MiHomeClientError as exc:
             logger.warning(
                 "[MiHome WebUI] 米家客户端请求失败: %s",
@@ -712,6 +718,11 @@ class MiHomeWebAPI:
             name = str(item.get("name") or "未知设备").strip() or "未知设备"
             model = str(item.get("model") or "").strip()
             suggested_category = suggest_category(model, item.get("spec_type", ""))
+            try:
+                validate_urn(item.get("spec_type"))
+                has_spec_urn = True
+            except SpecError:
+                has_spec_urn = False
             online = item.get("isOnline")
             if not isinstance(online, bool):
                 online = None
@@ -752,6 +763,7 @@ class MiHomeWebAPI:
                     "mappings": mappings,
                     "profile_matched": has_model_profile(model),
                     "suggested_category": suggested_category,
+                    "has_spec_urn": has_spec_urn,
                     "camera_hls_supported": model == CAMERA_HLS_MODEL,
                 }
             )
@@ -790,6 +802,7 @@ class MiHomeWebAPI:
                     "profile_matched": has_model_profile(model),
                     "camera_hls_supported": model == CAMERA_HLS_MODEL,
                     "missing_from_cloud": True,
+                    "has_spec_urn": False,
                 }
             )
 
@@ -843,62 +856,19 @@ class MiHomeWebAPI:
         return result
 
     def _tool_settings(self) -> dict[str, Any]:
-        scene_config = self._config.get("scene_tool", {})
-        if not isinstance(scene_config, dict):
-            scene_config = {}
-        scene_enable = bool(
-            scene_config.get(
-                "enable",
-                self._config.get("enable_scene_tool", False),
-            )
-        )
-        scene_admin_only = bool(
-            scene_config.get(
-                "admin_only",
-                self._config.get("scene_tool_admin_only", True),
-            )
-        )
-        control_config = self._config.get("control_tool", {})
-        if not isinstance(control_config, dict):
-            control_config = {}
-        allowed_devices = control_config.get("allowed_devices", [])
-        if isinstance(allowed_devices, str):
-            try:
-                allowed_devices = json.loads(allowed_devices)
-            except json.JSONDecodeError:
-                allowed_devices = []
-        if not isinstance(allowed_devices, list):
-            allowed_devices = []
-        allowed_aliases = []
-        for value in allowed_devices:
-            alias = str(value or "").strip()
-            if alias and alias not in allowed_aliases:
-                allowed_aliases.append(alias)
-
-        scene_risky = scene_enable and not scene_admin_only
-        control_enable = bool(control_config.get("enable", False))
-        control_admin_only = bool(control_config.get("admin_only", True))
-        control_risky = control_enable and not control_admin_only
+        scene = scene_tool_settings(self._config)
+        control = control_tool_settings(self._config)
         warnings = []
-        if scene_risky:
+        if scene["enable"] and not scene["admin_only"]:
             warnings.append("场景 Tool 当前允许非管理员调用，可能触发真实自动化。")
-        if control_risky:
+        if control["enable"] and not control["admin_only"]:
             warnings.append("设备控制 Tool 当前允许非管理员调用，可能触发真实物理操作。")
-        if control_enable and not allowed_aliases:
+        if control["enable"] and not control["allowed_devices"]:
             warnings.append("设备控制 Tool 已开启但白名单为空，当前控制范围为空。")
         return {
-            "scene_tool": {
-                "enable": scene_enable,
-                "admin_only": scene_admin_only,
-            },
-            "control_tool": {
-                "enable": control_enable,
-                "admin_only": control_admin_only,
-                "allowed_devices": allowed_aliases,
-            },
-            "enable_readonly_tool": bool(
-                self._config.get("enable_readonly_tool", False)
-            ),
+            "scene_tool": scene,
+            "control_tool": control,
+            "enable_readonly_tool": self._config.get("enable_readonly_tool") is True,
             "warnings": warnings,
         }
 
@@ -1193,7 +1163,7 @@ class MiHomeWebAPI:
         async with self._operation_lock:
             devices = await self._client.get_devices()
             self._device_snapshot = self._compact_device_snapshot(devices)
-            self._device_snapshot_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._device_snapshot_at = datetime.now().astimezone().isoformat(timespec="seconds")
         return devices
 
     async def sync_devices(self):
@@ -1483,7 +1453,11 @@ class MiHomeWebAPI:
                 }
             if speaker_removed:
                 allowed = [did for did in current_speaker["allowed_devices"] if did not in speaker_removed]
-                self._config["speaker_tool"] = {"enable": bool(allowed) and current_speaker["enable"], "allowed_devices": allowed}
+                self._config["speaker_tool"] = {
+                    "enable": bool(allowed) and current_speaker["enable"],
+                    "account": current_speaker["account"] if allowed else "",
+                    "allowed_devices": allowed,
+                }
             try:
                 await self._persist_config()
             except Exception:
@@ -1617,26 +1591,44 @@ class MiHomeWebAPI:
                 reason = str(exc)
                 if reason in {"statistics_unsupported", "statistics_schema_mismatch"}:
                     raise WebAPIError("当前型号尚无已核对的云端统计协议。可查看本次运行采集的本地历史。", 422) from exc
+                if reason == "device_not_found":
+                    raise WebAPIError("设备已离开云端目录，请重新同步设备。", 404) from exc
                 raise WebAPIError("云端统计响应无效或读取失败。", 502) from exc
         return _sensitive_json_response({"ok": True, "alias": alias, **result})
 
     def _speaker_revision(self) -> str:
-        return self._config_revision(("device_map", "speaker_tool"))
+        config_revision = self._config_revision(("device_map", "speaker_tool"))
+        account = self._client.account_fingerprint()
+        return hashlib.sha256(f"{config_revision}:{account}".encode("ascii")).hexdigest()
+
+    def _ensure_speaker_revision(self, revision: str) -> None:
+        if not hmac.compare_digest(revision, self._speaker_revision()):
+            raise WebAPIError("米家账号、设备映射或播报授权已变更，请重新读取授权。", 409)
 
     def _speaker_model(self, did: str) -> str:
         models = self._data_manager.load_state().get("did_to_model", {})
         return models.get(did, "") if isinstance(models, dict) else ""
 
+    def _speaker_settings_payload(self, did: str) -> dict[str, Any]:
+        model = self._speaker_model(did)
+        account = self._client.account_fingerprint()
+        control = control_tool_settings(self._config)
+        mapped = self._mapping_snapshot()[0]
+        legacy = model == SPEAKER_MODEL and control["enable"] and any(
+            mapped.get(alias) == did for alias in control["allowed_devices"]
+        )
+        return {
+            "ok": True, "supported": model == SPEAKER_MODEL, "account_ready": bool(account),
+            "authorized": speaker_allowed(self._config, did, model, account),
+            "legacy_authorized": legacy, "legacy_admin_only": control["admin_only"],
+            "revision": self._speaker_revision(),
+        }
+
     async def get_speaker_settings(self):
         self._ensure_operation_available()
         async with self._operation_lock:
-            alias, did = self._resolve_saved_target(request.query)
-            model = self._speaker_model(did)
-            return json_response({
-                "ok": True, "supported": model == SPEAKER_MODEL,
-                "authorized": speaker_allowed(self._config, did, model),
-                "revision": self._speaker_revision(),
-            })
+            _, did = self._resolve_saved_target(request.query)
+            return json_response(self._speaker_settings_payload(did))
 
     async def save_speaker_settings(self):
         data = await self._read_json_body()
@@ -1646,59 +1638,70 @@ class MiHomeWebAPI:
             raise WebAPIError("请明确确认播报授权变更。")
         self._ensure_operation_available()
         async with self._operation_lock:
-            self._ensure_revision(revision, ("device_map", "speaker_tool"))
-            alias, did = self._resolve_saved_target(data)
+            self._ensure_speaker_revision(revision)
+            _, did = self._resolve_saved_target(data)
+            account = self._client.account_fingerprint()
+            if not account:
+                raise MiHomeAuthError("login_required")
             if authorized and self._speaker_model(did) != SPEAKER_MODEL:
                 raise WebAPIError("当前型号尚未适配独立文本播报。", 422)
             settings = speaker_settings(self._config)
-            allowed = [item for item in settings["allowed_devices"] if item != did] if settings["enable"] else []
+            allowed = []
+            if settings["enable"] and account == settings["account"]:
+                allowed = [item for item in settings["allowed_devices"] if item != did]
             if authorized:
                 if len(allowed) >= MAX_BROADCAST_DEVICES:
                     raise WebAPIError("播报白名单已满。")
                 allowed.append(did)
             had = "speaker_tool" in self._config
             old = deepcopy(self._config.get("speaker_tool"))
-            self._config["speaker_tool"] = {"enable": bool(allowed), "allowed_devices": allowed}
+            self._config["speaker_tool"] = {
+                "enable": bool(allowed), "account": account if allowed else "", "allowed_devices": allowed,
+            }
             try:
                 await self._persist_config()
-            except Exception:
+            except (Exception, asyncio.CancelledError):
                 if had:
                     self._config["speaker_tool"] = old
                 else:
                     self._config.pop("speaker_tool", None)
                 raise
-            return json_response({
-                "ok": True, "supported": self._speaker_model(did) == SPEAKER_MODEL,
-                "authorized": authorized, "revision": self._speaker_revision(),
-                "mapping_revision": self._config_revision(_MAPPING_REVISION_KEYS),
-            })
+            return json_response(self._speaker_settings_payload(did))
 
     async def broadcast_speaker(self):
         data = await self._read_json_body()
+        if data.get("confirm") is not True:
+            raise WebAPIError("请明确确认发送播报。")
+        revision = self._expected_revision(data)
         try:
             message = validate_broadcast(data.get("text"))
         except ValueError as exc:
             raise WebAPIError(str(exc)) from exc
         self._ensure_operation_available()
         async with self._operation_lock:
+            self._ensure_speaker_revision(revision)
             alias, did = self._resolve_saved_target(data)
-            if not speaker_allowed(self._config, did, self._speaker_model(did)):
-                raise WebAPIError("该音箱未获得独立播报授权。", 403)
+            account = self._client.account_fingerprint()
+
+            def authorized() -> bool:
+                return (hmac.compare_digest(revision, self._speaker_revision())
+                        and self._mapping_snapshot()[0].get(alias) == did
+                        and speaker_allowed(self._config, did, self._speaker_model(did), account))
+
+            if not authorized():
+                raise WebAPIError("该音箱未获得当前米家账号的独立播报授权。", 403)
             try:
-                confirmed = await self._client.broadcast_text(
-                    did, message, alias, authorization_guard=lambda: (
-                        self._mapping_snapshot()[0].get(alias) == did
-                        and speaker_allowed(self._config, did, self._speaker_model(did))
-                    ),
-                )
+                outcome = await self._client.broadcast_text(did, message, alias, authorization_guard=authorized)
             except MiHomeControlError as exc:
                 reason = str(exc)
                 if reason == "speaker_rate_limited":
                     raise WebAPIError("同一音箱至少间隔 10 秒。", 429) from exc
                 if reason in {"speaker_schema_mismatch", "speaker_unsupported_model"}:
                     raise WebAPIError("当前型号或规格未通过播报校验，未下发。", 422) from exc
-                raise WebAPIError("播报结果未知，请检查设备，不要自动重发。", 502) from exc
-        return _sensitive_json_response({"ok": True, "confirmed": confirmed is True})
+                if reason == "control_permission_changed":
+                    raise WebAPIError("播报授权已变更，未下发。", 409) from exc
+                raise WebAPIError("播报结果未知，请先核对设备状态。", 502) from exc
+        return _sensitive_json_response({"ok": True, "confirmed": bool(outcome), "status": str(outcome)})
 
     async def set_camera_stream(self):
         data = await self._read_json_body()
@@ -1734,6 +1737,8 @@ class MiHomeWebAPI:
                         "米家云端已确认启动取流，但未返回有效的 HLS 地址。摄像头可能仍在取流，请尝试停止取流。",
                         502,
                     ) from exc
+                if str(exc) == "operation_outcome_unknown":
+                    raise WebAPIError("取流请求结果未知，请先检查设备状态。", 502) from exc
                 raise WebAPIError("米家云端未确认取流操作，请检查设备状态。", 502) from exc
         return _sensitive_json_response({"ok": True, "url": url} if start else {"ok": True})
 

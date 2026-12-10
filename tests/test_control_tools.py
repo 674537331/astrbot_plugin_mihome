@@ -119,9 +119,10 @@ class _Plugin:
                 "allowed_devices": ["客厅空调"] if allowed is None else allowed,
             }
         }
+        self.data_manager = types.SimpleNamespace(load_state=lambda: {})
         self.client = types.SimpleNamespace(
             set_property=AsyncMock(return_value=True),
-            preflight_properties=AsyncMock(),
+            preflight_properties=AsyncMock(side_effect=lambda _did, operations, **_: [None] * len(operations)),
             verify_property_state=AsyncMock(return_value="matched"),
             run_action=AsyncMock(),
             run_action_with_in=AsyncMock(),
@@ -145,7 +146,7 @@ class _Plugin:
     def _parse_category_map(self):
         return {"客厅空调": self._category}
 
-    def _get_model_by_did(self, _did):
+    def _get_model_by_did(self, _did, _state=None):
         return self._model
 
     @staticmethod
@@ -286,7 +287,7 @@ class PropertyControlTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_gateway_accepted_is_reported_as_unconfirmed(self):
         plugin = _Plugin()
-        plugin.client.set_property.return_value = False
+        plugin.client.set_property.return_value = client_module.ControlOutcome.ACCEPTED
         service = control_module.MiHomeControlTools(plugin)
         result = await service.control_device(
             _Event(),
@@ -420,7 +421,7 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
             [secret_text],
         )
         plugin.client.run_action_with_in.assert_awaited_once()
-        self.assertIn("成功", result)
+        self.assertIn("云端确认", result)
         self.assertNotIn(secret_text, result)
 
     async def test_independent_broadcast_is_plain_text_and_rate_limited(self):
@@ -499,23 +500,32 @@ class ClientCompatibilityTests(unittest.TestCase):
         self.assertEqual(parser(["write"]), (False, True))
         self.assertEqual(parser(None), (False, False))
 
-    def test_nonzero_action_code_is_rejected(self):
+    def test_control_receipt_checks_exact_code_and_target(self):
+        read = client_module.MiHomeClient._control_outcome
+        outcome = client_module.ControlOutcome
+        method = {"did": "did-1", "siid": 2, "aiid": 1}
         with self.assertRaises(client_module.MiHomeControlError):
-            client_module.MiHomeClient._validate_action_response(
-                {"result": [{"code": -704042011}]}
-            )
-        self.assertTrue(
-            client_module.MiHomeClient._validate_action_response({"code": 0})
-        )
-        self.assertFalse(
-            client_module.MiHomeClient._validate_action_response({"code": 1})
-        )
-        self.assertFalse(
-            client_module.MiHomeClient._validate_action_response(None)
-        )
-        self.assertFalse(
-            client_module.MiHomeClient._validate_action_response({})
-        )
+            read({"result": [{"code": -704042011}]}, method)
+        self.assertIs(read({"code": 0, **method}, method), outcome.CONFIRMED)
+        self.assertIs(read({"code": 1}, method), outcome.ACCEPTED)
+        for result in (None, {}, {"code": False}, {"code": 0.4},
+                       {"code": 0, "did": "other"}, {"code": 0, "result": []},
+                       {"did": "other", "result": {"code": 0}}, {"result": [{"code": 0}, {"code": 0}]}):
+            with self.subTest(result=result):
+                self.assertIs(read(result, method), outcome.UNKNOWN)
+
+    def test_integer_bit_width_applies_without_an_explicit_range(self):
+        prop = types.SimpleNamespace(type="uint", format="uint8", range=None)
+        coerce = client_module.MiHomeClient._coerce_property_value
+        self.assertEqual(coerce(prop, "255"), 255)
+        with self.assertRaises(ValueError):
+            coerce(prop, "256")
+
+    def test_action_profile_underscores_match_official_hyphens(self):
+        method = {"siid": 2, "aiid": 1}
+        device = types.SimpleNamespace(action_list={"start-sweep": types.SimpleNamespace(method=method)})
+        self.assertEqual(client_module.MiHomeClient._build_action_method(device, "did", "start_sweep"),
+                         {**method, "did": "did"})
 
     def test_integer_properties_reject_fractional_values(self):
         client = object.__new__(client_module.MiHomeClient)
@@ -581,7 +591,7 @@ class ClientCompatibilityTests(unittest.TestCase):
         client._configure_api_instance(api)
 
         api._init_session()
-        rebuilt_request = api.session.request.func
+        rebuilt_request = api.session.request.__wrapped__
         result = api.session.request("POST", "https://example.invalid")
 
         self.assertEqual(result, "rebuilt")
@@ -638,37 +648,24 @@ class ClientCompatibilityTests(unittest.TestCase):
             client_module.HTTP_REQUEST_TIMEOUT,
         )
 
+    @staticmethod
+    def _cached_spec(urn, *, field="on", service="switch", fmt="bool", unit=None, value_range=None):
+        adapter = sys.modules[f"{PACKAGE}._miot_spec_v2"]
+        return adapter.normalize_spec(urn, {"type": urn, "description": "测试设备", "services": [{
+            "iid": 2, "type": f"urn:miot-spec-v2:service:{service}:00000001:1",
+            "properties": [{
+                "iid": 1, "type": f"urn:miot-spec-v2:property:{field}:00000001:1",
+                "format": fmt, "access": ["read", "write"], "unit": unit, "value-range": value_range,
+            }],
+        }]})
+
     def test_prepare_device_uses_validated_local_spec_cache(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             auth_path = Path(temp_dir) / "auth.json"
             model = "example.switch.v1"
             urn = "urn:miot-spec-v2:device:switch:0000A003:example-switch:1"
             spec_path = Path(temp_dir) / client_module.miot_cache_filename(urn)
-            spec_path.write_text(
-                json.dumps(
-                    {
-                        "name": "测试开关",
-                        "version": 2,
-                        "spec_type": urn,
-                        "properties": [
-                            {
-                                "name": "on",
-                                "short_name": "on",
-                                "service": "switch",
-                                "description": "开关",
-                                "type": "bool",
-                                "rw": "rw",
-                                "range": None,
-                                "value-list": None,
-                                "method": {"siid": 2, "piid": 1},
-                            }
-                        ],
-                        "actions": [],
-                    },
-                    ensure_ascii=False,
-                ),
-                encoding="utf-8",
-            )
+            spec_path.write_text(json.dumps(self._cached_spec(urn)), encoding="utf-8")
             client = object.__new__(client_module.MiHomeClient)
             client.data_manager = MagicMock()
             client.data_manager.get_auth_path.return_value = str(auth_path)
@@ -720,14 +717,9 @@ class ClientCompatibilityTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
             spec_path = root / client_module.miot_cache_filename(urn)
-            spec_path.write_text(json.dumps({
-                "version": 2, "spec_type": urn, "name": "灯",
-                "properties": [{
-                    "name": "brightness", "short_name": "brightness", "service": "light",
-                    "description": "亮度", "type": "uint", "rw": "rw", "range": [1, 100, 1],
-                    "value-list": None, "unit": "percentage", "method": {"siid": 2, "piid": 1},
-                }], "actions": [],
-            }), encoding="utf-8")
+            spec = self._cached_spec(urn, field="brightness", service="light", fmt="uint8",
+                                     unit="percentage", value_range=[1, 100, 1])
+            spec_path.write_text(json.dumps(spec), encoding="utf-8")
             client = object.__new__(client_module.MiHomeClient)
             client.data_manager = MagicMock()
             client.data_manager.get_auth_path.return_value = str(root / "auth.json")
@@ -821,8 +813,8 @@ class ClientCompatibilityTests(unittest.TestCase):
             )
 
             self.assertIsNone(
-                client_module.MiHomeClient._read_device_spec_cache(
-                    cache_path
+                client_module.MiHomeClient._read_spec_v2_cache(
+                    cache_path, "urn:miot-spec-v2:device:light:0000A001:example-light:1"
                 )
             )
 
@@ -978,8 +970,8 @@ class ClientCompatibilityTests(unittest.TestCase):
         ):
             refreshed = client._prepare_device_sync(devices[-1]["did"])
 
-        self.assertIs(refreshed.api, client.api)
-        self.assertIsNot(refreshed.api, previous_api)
+        self.assertIs(client._prepared_device_cache[refreshed.did][1], client.api)
+        self.assertIsNot(client._prepared_device_cache[refreshed.did][1], previous_api)
         client.api.get_devices_list.assert_called_once_with()
 
 
@@ -1298,6 +1290,19 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
         rejected = self._client_with_property_response({"code": -1})
         with self.assertRaises(client_module.MiHomeControlError):
             await rejected.set_property("did", "volume", 20, "音箱")
+
+    async def test_changed_spec_invalidates_the_prepared_property(self):
+        client = self._client_with_property_response({"code": 0})
+        device = client._prepare_device_sync.return_value
+        device.model = "example.speaker"
+        device._miot_spec_metadata = {"spec_type": "first"}
+        [prepared] = await client.preflight_properties(
+            "did", [{"property": "volume", "value": 20}], expected_model=device.model,
+        )
+        device._miot_spec_metadata = {"spec_type": "updated"}
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "control_target_changed"):
+            await client.set_property("did", "volume", 20, expected_model=device.model, prepared=prepared)
+        client.api.set_devices_prop.assert_not_called()
 
     async def test_login_status_accepts_existing_state_snapshot(self):
         client = object.__new__(client_module.MiHomeClient)
@@ -2413,13 +2418,13 @@ class V830SafetyRegressionTests(unittest.TestCase):
             client_module.MiHomeClient._build_action_method(device, "did", "innocent")
 
     def test_oh2p_duplicate_mute_is_resolved_by_identity(self):
-        rows = [
-            {"name": "mute-4", "short_name": "mute", "service": "microphone", "type": "bool", "method": {"siid": 4, "piid": 1}},
-            {"name": "mute-2", "short_name": "mute", "service": "speaker", "type": "bool", "method": {"siid": 2, "piid": 2}},
-        ]
-        self.assertEqual(client_module.verified_legacy_properties("xiaomi.wifispeaker.oh2p", rows),
+        document = json.loads((ROOT / "tests/fixtures/miot-v2/xiaomi-oh2p.json").read_text(encoding="utf-8"))
+        adapter = sys.modules[f"{PACKAGE}._miot_spec_v2"]
+        urn = document["type"]
+        rows = adapter.normalize_spec(urn, document)["properties"]
+        self.assertEqual(client_module.verified_legacy_properties("xiaomi.wifispeaker.oh2p", urn, rows),
                          {"mute": "mute-2", "microphone-mute": "mute-4"})
-        self.assertEqual(client_module.verified_legacy_properties("other", rows), {})
+        self.assertEqual(client_module.verified_legacy_properties("other", urn, rows), {})
 
 
 class V830BatchRegressionTests(unittest.IsolatedAsyncioTestCase):

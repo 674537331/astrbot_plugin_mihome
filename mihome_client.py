@@ -7,14 +7,19 @@ import asyncio
 import json
 import math
 import functools
+import hashlib
 import inspect
 import subprocess
 import tempfile
 import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import datetime
+from enum import StrEnum
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Dict, Callable, Awaitable, Union, Any, Optional, List
 from urllib import parse
 
@@ -25,7 +30,6 @@ from astrbot.api import logger
 try:
     from mijiaAPI import (
         mijiaAPI,
-        mijiaDevice,
         LoginError,
         DeviceNotFoundError,
         DeviceSetError,
@@ -46,6 +50,7 @@ except (ImportError, OSError) as exc:
     raise
 
 from ._upstream_logs import silence_mijiaapi_logs
+from ._auth_storage import save_auth_data
 
 # 固定版本的导入不执行业务请求；在创建实例前静默其原文日志，防止
 # DEBUG 的令牌/请求体及 WARNING 的设备标识/控制值进入日志。
@@ -76,20 +81,27 @@ from .statistics_policy import (  # noqa: E402
 )
 from ._miot_spec_v2 import (  # noqa: E402
     SpecError, cache_filename as miot_cache_filename, service_qualified_aliases, validate_urn,
-    denied_action_name, verified_legacy_properties, valid_property_metadata,
+    denied_action_name, integer_bounds, validate_spec, verified_legacy_properties,
 )
 
 LOGIN_IDLE = "idle"
 LOGIN_RUNNING = "running"
 HTTP_REQUEST_TIMEOUT = (8.0, 20.0)
+DIRECTORY_REQUEST_BUDGET = 30.0
+_DIRECTORY_DEADLINE: ContextVar[float | None] = ContextVar("mihome_directory_deadline", default=None)
 LOGIN_PROCESS_STOP_TIMEOUT = 5.0
 SPEC_FETCH_TIMEOUT = 25.0
 SPEC_V2_CACHE_TTL = 7 * 24 * 3600
 SPEC_V2_MAX_CACHE_BYTES = 8 * 1024 * 1024
+SPEC_MEMORY_BYTES = 6 * 1024 * 1024
+SPEC_DISK_BYTES = 64 * 1024 * 1024
+SPEC_DISK_ENTRIES = 128
+SPEC_RETRY_DELAY = 15.0
 PREPARED_DEVICE_CACHE_TTL = 60.0
 PREPARED_DEVICE_CACHE_MAX_SIZE = 64
 DEVICE_DIRECTORY_TTL = 60.0
 MAX_CACHED_DIRECTORY_ROWS = 2048
+MAX_DIRECTORY_ROWS = 8192
 STATUS_SNAPSHOT_TTL = 24 * 3600
 MAX_STATUS_SNAPSHOTS = 128
 WORKER_QR_PAYLOAD_START = "[WORKER_QR_LOGIN_URL]"
@@ -115,6 +127,10 @@ class MiHomeDeviceDirectoryError(MiHomeClientError):
     """米家设备目录无法可靠读取，不能据此判定设备不存在。"""
 
 
+class MiHomeSpecError(MiHomeClientError):
+    """A public device specification could not be used."""
+
+
 class MiHomeAuthError(MiHomeClientError):
     pass
 
@@ -125,6 +141,23 @@ class MiHomeControlError(MiHomeClientError):
 
 class MiHomeSceneError(MiHomeClientError):
     pass
+
+
+class ControlOutcome(StrEnum):
+    CONFIRMED = "cloud_confirmed"
+    ACCEPTED = "gateway_accepted"
+    UNKNOWN = "unknown"
+
+    def __bool__(self) -> bool:
+        return self is ControlOutcome.CONFIRMED
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedProperty:
+    api: Any
+    generation: int
+    spec: dict | None
+    request: dict
 
 
 class MiHomeClient:
@@ -175,7 +208,8 @@ class MiHomeClient:
         self._status_snapshots = OrderedDict()
         self._observed_history = OrderedDict()
         self._broadcast_cooldowns = {}
-        self.api = None
+        previous_api, self.api = getattr(self, "api", None), None
+        self._close_session(getattr(previous_api, "session", None))
         if not self.data_manager.auth_storage_is_secure():
             raise MiHomeClientError(
                 "登录凭证存储路径安全检查失败，请检查数据目录权限"
@@ -183,6 +217,15 @@ class MiHomeClient:
         api = mijiaAPI(self.data_manager.get_auth_path())
         self._configure_api_instance(api)
         self.api = api
+
+    @staticmethod
+    def _close_session(session: Any) -> None:
+        close = getattr(session, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception as exc:
+                logger.debug(f"[MiHome] 关闭云端会话失败: {type(exc).__name__}")
 
     def _clear_prepared_device_cache(self) -> None:
         cache = getattr(self, "_prepared_device_cache", None)
@@ -199,11 +242,7 @@ class MiHomeClient:
         if len(rows) > MAX_CACHED_DIRECTORY_ROWS:
             cache.pop(key, None)
             return now
-        safe_rows = [
-            {field: item.get(field) for field in ("did", "name", "model", "spec_type")}
-            for item in rows if isinstance(item, dict)
-        ]
-        cache[key] = (now, self.api, safe_rows)
+        cache[key] = (now, self.api, rows)
         return now
 
     def _get_device_directory(self, key: str, getter, label: str) -> tuple[list, float]:
@@ -236,11 +275,25 @@ class MiHomeClient:
             or getattr(session, "_astrbot_timeout_configured", False)
         ):
             return
-        session.request = functools.partial(
-            request,
-            timeout=HTTP_REQUEST_TIMEOUT,
-        )
+        @functools.wraps(request)
+        def timed_request(*args: Any, **kwargs: Any) -> Any:
+            kwargs["timeout"] = self._network_timeout(kwargs.get("timeout") or HTTP_REQUEST_TIMEOUT)
+            return request(*args, **kwargs)
+
+        session.request = timed_request
         session._astrbot_timeout_configured = True
+
+    @staticmethod
+    def _network_timeout(timeout: float | tuple[float, float]) -> float | tuple[float, float]:
+        deadline = _DIRECTORY_DEADLINE.get()
+        if deadline is None:
+            return timeout
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RequestsTimeout("device directory time budget exhausted")
+        if isinstance(timeout, tuple):
+            return min(timeout[0], remaining), min(timeout[1], remaining)
+        return min(timeout, remaining)
 
     @staticmethod
     def _get_location_with_timeout(api: Any) -> Dict[str, Any]:
@@ -264,7 +317,7 @@ class MiHomeClient:
             service_ret = service_session.get(
                 api.service_login_url,
                 headers=headers,
-                timeout=HTTP_REQUEST_TIMEOUT,
+                timeout=MiHomeClient._network_timeout(HTTP_REQUEST_TIMEOUT),
             )
         service_data = api._handle_ret(service_ret, verify_code=False)
         location = service_data["location"]
@@ -292,7 +345,10 @@ class MiHomeClient:
             original_init_session = init_session
 
             def init_session_with_timeout(*args: Any, **kwargs: Any) -> Any:
+                previous = getattr(api, "session", None)
                 result = original_init_session(*args, **kwargs)
+                if getattr(api, "session", None) is not previous:
+                    self._close_session(previous)
                 self._configure_api_session(api)
                 return result
 
@@ -312,6 +368,8 @@ class MiHomeClient:
             api._astrbot_get_location_wrapped = True
 
         self._configure_api_session(api)
+        if callable(getattr(api, "_save_auth_data", None)):
+            api._save_auth_data = functools.partial(save_auth_data, api)
 
     async def _run_sync_call(
         self,
@@ -486,6 +544,13 @@ class MiHomeClient:
         if not self.data_manager.auth_exists():
             raise MiHomeAuthError("login_required")
 
+    def account_fingerprint(self) -> str:
+        auth = getattr(self.api, "auth_data", {})
+        user = auth.get("userId") if isinstance(auth, dict) else None
+        if type(user) not in (str, int) or not str(user).strip():
+            return ""
+        return hashlib.sha256(f"mihome-speaker:{user}".encode("utf-8")).hexdigest()
+
     @asynccontextmanager
     async def _api_operation(self):
         generation = getattr(self, "_login_generation", 0)
@@ -523,34 +588,72 @@ class MiHomeClient:
         return False, False
 
     @staticmethod
-    def _validate_action_response(response: Any) -> bool:
-        """校验动作结果；返回 False 表示网关已接收但结果无法确认。"""
+    def _control_outcome(response: Any, method: dict) -> ControlOutcome:
+        """Check a single result and any target identifiers returned by the SDK."""
+        def parse_code(item: dict) -> int | None:
+            code = item.get("code")
+            if type(code) is int:
+                return code
+            if isinstance(code, str) and re.fullmatch(r"-?[0-9]{1,12}", code):
+                return int(code)
+            return None
 
-        confirmed = True
-        saw_code = False
-        candidates: List[Any] = [response]
-        if isinstance(response, dict):
-            nested = response.get("result")
-            if isinstance(nested, list):
-                candidates.extend(nested)
-            elif isinstance(nested, dict):
-                candidates.append(nested)
-        elif isinstance(response, list):
-            candidates.extend(response)
+        def matches_target(item: dict) -> bool:
+            for key in ("did", "siid", "piid", "aiid"):
+                if key not in item:
+                    continue
+                echoed = item[key]
+                if key == "did" and type(echoed) in (str, int):
+                    echoed = str(echoed)
+                expected = method.get(key)
+                if expected is None or type(echoed) is not type(expected) or echoed != expected:
+                    return False
+            return True
 
-        for item in candidates:
-            if not isinstance(item, dict) or "code" not in item:
-                continue
-            try:
-                code = int(item["code"])
-            except (TypeError, ValueError):
-                continue
-            saw_code = True
-            if code == 1:
-                confirmed = False
-            elif code != 0:
-                raise MiHomeControlError(f"cloud_rejected:{code}")
-        return confirmed if saw_code else False
+        envelope_code = None
+        if isinstance(response, dict) and "result" in response:
+            if not matches_target(response):
+                return ControlOutcome.UNKNOWN
+            envelope_code = parse_code(response)
+            if "code" in response and envelope_code is None:
+                return ControlOutcome.UNKNOWN
+            if envelope_code not in (None, 0, 1):
+                raise MiHomeControlError(f"cloud_rejected:{envelope_code}")
+            response = response["result"]
+        if isinstance(response, list):
+            response = response[0] if len(response) == 1 else None
+        if not isinstance(response, dict) or not matches_target(response):
+            return ControlOutcome.UNKNOWN
+        code = parse_code(response)
+        if code is None:
+            return ControlOutcome.UNKNOWN
+        if code not in (0, 1):
+            raise MiHomeControlError(f"cloud_rejected:{code}")
+        return ControlOutcome.ACCEPTED if code == 1 or envelope_code == 1 else ControlOutcome.CONFIRMED
+
+    def _record_control(self, device_name: str, outcome: str, error: str = "") -> None:
+        self.data_manager.update_state(
+            last_control_error=error, last_control_device=device_name, last_control_status=str(outcome),
+        )
+
+    async def _send_control(self, handler, method: dict, device_name: str, operation: str) -> tuple[ControlOutcome, Any]:
+        try:
+            response = await self._run_sync_call(handler, method, warn_after=15.0, operation=operation)
+        except asyncio.CancelledError:
+            self._record_control(device_name, ControlOutcome.UNKNOWN)
+            raise
+        except (asyncio.TimeoutError, RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
+            self._record_control(device_name, ControlOutcome.UNKNOWN)
+            raise MiHomeControlError("operation_outcome_unknown") from exc
+        outcome = self._control_outcome(response, method)
+        self._record_control(device_name, outcome)
+        return outcome, response
+
+    @staticmethod
+    def _action_definition(device: Any, method: dict) -> dict | None:
+        identity = {"siid": method["siid"], "aiid": method["aiid"]}
+        return next((row for row in getattr(device, "_miot_spec_metadata", {}).get("actions", [])
+                     if row["method"] == identity), None)
 
     @staticmethod
     def _build_action_method(
@@ -559,16 +662,17 @@ class MiHomeClient:
         action: str,
     ) -> Dict[str, Any]:
         action_list = getattr(device, "action_list", {})
-        if not isinstance(action_list, dict) or action not in action_list:
+        if not isinstance(action_list, dict):
             raise MiHomeControlError(f"action_not_found:{action}")
-        method = dict(getattr(action_list[action], "method", {}) or {})
+        resolved = (action_list.get(action) or action_list.get(action.replace("_", "-"))
+                    or action_list.get(action.replace("-", "_")))
+        if resolved is None:
+            raise MiHomeControlError(f"action_not_found:{action}")
+        method = dict(getattr(resolved, "method", {}) or {})
         if set(method) != {"siid", "aiid"} or any(type(v) is not int or v <= 0 for v in method.values()):
             raise MiHomeControlError(f"action_schema_missing:{action}")
-        rows = getattr(device, "_miot_spec_metadata", {}).get("actions", [])
-        if denied_action_name(action) or any(
-            row.get("method") == method and denied_action_name(row.get("short_name"))
-            for row in rows
-        ):
+        row = MiHomeClient._action_definition(device, method)
+        if denied_action_name(action) or (row and denied_action_name(row.get("short_name"))):
             raise MiHomeControlError("cross_device_action_denied")
         method["did"] = did
         return method
@@ -622,7 +726,14 @@ class MiHomeClient:
         )
         if not writable:
             raise ValueError("属性不可写")
+        value = self._coerce_property_value(prop_info, value)
+        method = dict(getattr(prop_info, "method", {}) or {})
+        if set(method) != {"siid", "piid"} or any(type(v) is not int or v <= 0 for v in method.values()):
+            raise ValueError("设备规格缺少属性调用方法")
+        return {**method, "did": did, "value": value}
 
+    @staticmethod
+    def _coerce_property_value(prop_info: Any, value: Any) -> Any:
         value_type = str(getattr(prop_info, "type", "") or "").lower()
         if value_type == "bool":
             if isinstance(value, str):
@@ -662,6 +773,9 @@ class MiHomeClient:
                 value = converted
             if value_type == "uint" and value < 0:
                 raise ValueError("无符号整数不能为负数")
+            bounds = integer_bounds(getattr(prop_info, "format", value_type))
+            if bounds is not None and not bounds[0] <= value <= bounds[1]:
+                raise ValueError("整数属性超出规格位宽")
         elif value_type == "float":
             if isinstance(value, bool):
                 raise ValueError("浮点属性不能使用布尔值")
@@ -681,13 +795,12 @@ class MiHomeClient:
                 raise ValueError("属性值超出设备规格范围")
             if len(range_info) >= 3 and range_info[2]:
                 step = range_info[2]
-                quotient = (value - minimum) / step
-                if not math.isclose(
-                    quotient,
-                    round(quotient),
-                    rel_tol=0.0,
-                    abs_tol=1e-9,
-                ):
+                if all(type(number) is int for number in (value, minimum, step)):
+                    on_step = (value - minimum) % step == 0
+                else:
+                    quotient = (value - minimum) / step
+                    on_step = math.isclose(quotient, round(quotient), rel_tol=0.0, abs_tol=1e-9)
+                if not on_step:
                     raise ValueError("属性值不符合设备规格步长")
 
         value_list = getattr(prop_info, "value_list", None) or []
@@ -700,12 +813,7 @@ class MiHomeClient:
             if value not in allowed_values:
                 raise ValueError("属性值不在设备规格枚举中")
 
-        method = dict(getattr(prop_info, "method", {}) or {})
-        if set(method) != {"siid", "piid"} or any(type(v) is not int or v <= 0 for v in method.values()):
-            raise ValueError("设备规格缺少属性调用方法")
-        method["did"] = did
-        method["value"] = value
-        return method
+        return value
 
     def _unit_suffix(self, unit: Any) -> str:
         mapping = {
@@ -747,156 +855,131 @@ class MiHomeClient:
         return f"{value}{self._unit_suffix(getattr(prop_info, 'unit', ''))}"
 
     @staticmethod
-    def _device_spec_has_compatible_schema(spec: Any) -> bool:
-        """确认缓存可由固定版本 mijiaAPI 的 DevProp/DevAction 消费。"""
-
-        if (
-            not isinstance(spec, dict)
-            or not isinstance(spec.get("properties"), list)
-            or not isinstance(spec.get("actions"), list)
-        ):
-            return False
-
-        def has_integer_method(
-            item: Any,
-            *method_keys: str,
-        ) -> bool:
-            if not isinstance(item, dict):
-                return False
-            method = item.get("method")
-            return isinstance(method, dict) and all(
-                isinstance(method.get(key), int)
-                and not isinstance(method.get(key), bool)
-                for key in method_keys
-            )
-
-        required_prop_keys = {
-            "name",
-            "description",
-            "type",
-            "rw",
-            "range",
-            "method",
-        }
-        for prop in spec["properties"]:
-            if (
-                not isinstance(prop, dict)
-                or not str(prop.get("name", "")).strip()
-                or not required_prop_keys.issubset(prop)
-                or not has_integer_method(prop, "siid", "piid")
-            ):
-                return False
-
-        required_action_keys = {"name", "description", "method"}
-        for action in spec["actions"]:
-            if (
-                not isinstance(action, dict)
-                or not str(action.get("name", "")).strip()
-                or not required_action_keys.issubset(action)
-                or not has_integer_method(action, "siid", "aiid")
-            ):
-                return False
-        return True
-
-    @staticmethod
-    def _read_device_spec_cache(cache_path: Path) -> Optional[Dict[str, Any]]:
-        if cache_path.is_symlink():
-            raise MiHomeClientError("设备规格缓存路径类型异常")
-        if not cache_path.exists():
-            return None
-        if not cache_path.is_file():
-            raise MiHomeClientError("设备规格缓存路径类型异常")
-        try:
-            with cache_path.open("r", encoding="utf-8") as file:
-                spec = json.load(file)
-        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-            return None
-        if not MiHomeClient._device_spec_has_compatible_schema(spec):
-            return None
-        return spec
-
-    @classmethod
-    def _read_spec_v2_cache(cls, path: Path, urn: str) -> Optional[Dict[str, Any]]:
-        if path.is_symlink():
-            raise MiHomeClientError("设备规格缓存路径类型异常")
-        if not path.exists():
-            return None
-        if not path.is_file():
-            raise MiHomeClientError("设备规格缓存路径类型异常")
+    def _read_spec_v2_cache(path: Path, urn: str) -> Optional[Dict[str, Any]]:
+        if path.is_symlink() or (path.exists() and not path.is_file()):
+            raise MiHomeSpecError("设备规格缓存路径类型异常")
         try:
             stat = path.stat()
             age = time.time() - stat.st_mtime
-            if stat.st_size > SPEC_V2_MAX_CACHE_BYTES or age < 0 or age > SPEC_V2_CACHE_TTL:
+            if stat.st_size > SPEC_V2_MAX_CACHE_BYTES or not 0 <= age <= SPEC_V2_CACHE_TTL:
                 return None
-            spec = cls._read_device_spec_cache(path)
-        except OSError:
-            return None
-        if spec is None or spec.get("version") != 2 or spec.get("spec_type") != urn:
-            return None
-        for key, iid_key in (("properties", "piid"), ("actions", "aiid")):
-            rows = spec[key]
-            names = [row["name"] for row in rows]
-            methods = [(row["method"]["siid"], row["method"][iid_key]) for row in rows]
-            if (any(not isinstance(name, str) for name in names)
-                    or len(set(names)) != len(names)
-                    or len(set(methods)) != len(methods)
-                    or any(siid <= 0 or iid <= 0 for siid, iid in methods)):
-                return None
-            if any(not isinstance(row.get("service"), str)
-                   or not isinstance(row.get("short_name"), str) for row in rows):
-                return None
-        try:
-            if any(not valid_property_metadata(row) for row in spec["properties"]):
-                return None
-            for row in spec["actions"]:
-                for key in ("in", "out"):
-                    values = row.get(key, [])
-                    if not isinstance(values, list) or any(type(i) is not int or i <= 0 for i in values):
-                        return None
-        except (TypeError, ValueError, OverflowError):
+            with path.open("r", encoding="utf-8") as file:
+                spec = json.load(file)
+            validate_spec(spec, urn)
+        except (OSError, ValueError, OverflowError, RecursionError):
             return None
         return spec
 
+    @staticmethod
+    def _prune_spec_cache(directory: Path, current: Path) -> None:
+        entries = []
+        for path in directory.glob("miot-v2-*.json"):
+            if (path.is_symlink() or not path.is_file()
+                    or re.fullmatch(r"miot-v2-[0-9a-f]{64}\.json", path.name) is None):
+                continue
+            try:
+                stat = path.stat()
+                entries.append((path, stat.st_mtime, stat.st_size))
+            except OSError:
+                continue
+        entries.sort(key=lambda entry: (entry[0] != current, -entry[1]))
+        now = time.time()
+        retained_size = 0
+        retained_count = 0
+        for path, modified_at, size in entries:
+            if (path == current or (0 <= now - modified_at <= SPEC_V2_CACHE_TTL
+                    and retained_size + size <= SPEC_DISK_BYTES
+                    and retained_count < SPEC_DISK_ENTRIES)):
+                retained_size += size
+                retained_count += 1
+                continue
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                logger.debug("[MiHome] 无法回收一份过期规格缓存。")
+
     def _load_or_fetch_device_spec_v2(self, urn: str, *, force: bool = False) -> Dict[str, Any]:
-        """Fetch only the cloud-provided full URN; retain legacy caches for rollback."""
         try:
             urn = validate_urn(urn)
         except SpecError as exc:
-            raise MiHomeClientError("设备规格 URN 无效") from exc
+            raise MiHomeSpecError("设备规格 URN 无效，请重新同步云端设备") from exc
         cache_dir = Path(self.data_manager.get_auth_path()).parent
         if cache_dir.is_symlink() or not cache_dir.is_dir():
-            raise MiHomeClientError("设备规格缓存目录类型异常")
+            raise MiHomeSpecError("设备规格缓存目录类型异常")
         filename = miot_cache_filename(urn)
         cache_path = cache_dir / filename
-        cached = self._read_spec_v2_cache(cache_path, urn)
-        if cached is not None and not force:
-            return cached
-        worker = Path(__file__).with_name("_spec_worker_v2.py")
-        creation_flags = (
-            subprocess.CREATE_NO_WINDOW
-            if os.name == "nt" and hasattr(subprocess, "CREATE_NO_WINDOW") else 0
-        )
+        if cache_path.is_symlink() or (cache_path.exists() and not cache_path.is_file()):
+            raise MiHomeSpecError("设备规格缓存路径类型异常")
+
+        memory = getattr(self, "_spec_memory", None)
+        if memory is None:
+            memory = self._spec_memory = OrderedDict()
+        failures = getattr(self, "_spec_failures", None)
+        if failures is None:
+            failures = self._spec_failures = OrderedDict()
+        if not force:
+            cached = memory.pop(urn, None)
+            if cached is not None:
+                try:
+                    stat = cache_path.stat()
+                except OSError:
+                    stat = None
+                if (stat is not None and cached[:2] == (stat.st_mtime_ns, stat.st_size)
+                        and 0 <= time.time() - stat.st_mtime <= SPEC_V2_CACHE_TTL):
+                    memory[urn] = cached
+                    return cached[2]
+            spec = self._read_spec_v2_cache(cache_path, urn)
+            if spec is None and (failure := failures.get(urn)):
+                attempted_at, message = failure
+                if time.monotonic() - attempted_at < SPEC_RETRY_DELAY:
+                    raise MiHomeSpecError(message)
+        else:
+            spec = None
+
+        if spec is None:
+            worker = Path(__file__).with_name("_spec_worker_v2.py")
+            creation_flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+            try:
+                with tempfile.TemporaryDirectory(prefix=".miot-v2-", dir=cache_dir) as temp_dir:
+                    completed = subprocess.run(
+                        [sys.executable, "-u", str(worker), urn, temp_dir],
+                        capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        timeout=SPEC_FETCH_TIMEOUT, check=False, creationflags=creation_flags,
+                    )
+                    if completed.returncode != 0:
+                        if "(SpecError)" in completed.stdout:
+                            raise MiHomeSpecError("官方设备规格结构异常，请核对型号与规格版本")
+                        raise MiHomeSpecError("无法获取官方设备规格，请检查网络或稍后刷新")
+                    candidate = Path(temp_dir) / filename
+                    spec = self._read_spec_v2_cache(candidate, urn)
+                    if spec is None:
+                        raise MiHomeSpecError("设备规格返回内容无效")
+                    os.replace(candidate, cache_path)
+                self._prune_spec_cache(cache_dir, cache_path)
+            except (MiHomeSpecError, subprocess.TimeoutExpired, OSError) as exc:
+                if isinstance(exc, subprocess.TimeoutExpired):
+                    message = "设备规格获取超时，请稍后刷新"
+                elif isinstance(exc, OSError):
+                    message = "设备规格缓存写入失败"
+                else:
+                    message = str(exc)
+                failures[urn] = (time.monotonic(), message)
+                failures.move_to_end(urn)
+                while len(failures) > PREPARED_DEVICE_CACHE_MAX_SIZE:
+                    failures.popitem(last=False)
+                raise MiHomeSpecError(message) from exc
+        failures.pop(urn, None)
         try:
-            with tempfile.TemporaryDirectory(prefix=".miot-v2-", dir=cache_dir) as temp_dir:
-                completed = subprocess.run(
-                    [sys.executable, "-u", str(worker), urn, temp_dir],
-                    capture_output=True, text=True, encoding="utf-8", errors="replace",
-                    timeout=SPEC_FETCH_TIMEOUT, check=False, creationflags=creation_flags,
-                )
-                if completed.returncode != 0:
-                    raise MiHomeClientError("设备规格获取失败，请稍后重试")
-                candidate = Path(temp_dir) / filename
-                spec = self._read_spec_v2_cache(candidate, urn)
-                if spec is None:
-                    raise MiHomeClientError("设备规格返回内容无效")
-                candidate.chmod(0o600)
-                os.replace(candidate, cache_path)
-                cache_path.chmod(0o600)
-                return spec
-        except subprocess.TimeoutExpired as exc:
-            raise MiHomeClientError("设备规格获取超时，请稍后重试") from exc
-        except OSError as exc:
-            raise MiHomeClientError("设备规格缓存写入失败") from exc
+            stat = cache_path.stat()
+        except OSError:
+            return spec
+        if stat.st_size <= SPEC_MEMORY_BYTES:
+            memory[urn] = (stat.st_mtime_ns, stat.st_size, spec)
+            memory.move_to_end(urn)
+            while (len(memory) > PREPARED_DEVICE_CACHE_MAX_SIZE
+                   or sum(entry[1] for entry in memory.values()) > SPEC_MEMORY_BYTES):
+                memory.popitem(last=False)
+        return spec
 
     @staticmethod
     def _read_device_directory(
@@ -905,6 +988,7 @@ class MiHomeClient:
     ) -> List[Dict[str, Any]]:
         """读取设备目录；结构异常不能降级为 DeviceNotFoundError。"""
 
+        deadline = _DIRECTORY_DEADLINE.set(time.monotonic() + DIRECTORY_REQUEST_BUDGET)
         try:
             rows = getter()
         except KeyError as exc:
@@ -914,12 +998,33 @@ class MiHomeClient:
             raise MiHomeDeviceDirectoryError(
                 f"{source_label}响应结构异常，请稍后重新同步"
             ) from exc
+        finally:
+            _DIRECTORY_DEADLINE.reset(deadline)
         if not isinstance(rows, list):
             logger.warning(f"[MiHome] {source_label}返回类型异常")
             raise MiHomeDeviceDirectoryError(
                 f"{source_label}响应结构异常，请稍后重新同步"
             )
-        return rows
+        if len(rows) > MAX_DIRECTORY_ROWS:
+            raise MiHomeDeviceDirectoryError(f"{source_label}超过单次可处理的设备数量")
+        devices = []
+        for row in rows:
+            if not isinstance(row, dict) or type(row.get("did")) not in (str, int):
+                continue
+            did = str(row["did"]).strip()
+            if not did or len(did) > 128:
+                continue
+            name, model, urn = (row.get(field) for field in ("name", "model", "spec_type"))
+            online = row.get("isOnline")
+            shared = row.get("isShared", row.get("is_shared", row.get("shared")))
+            devices.append({
+                "did": did, "name": name[:256] if isinstance(name, str) else "",
+                "model": model.strip() if isinstance(model, str) and len(model) <= 160 else "",
+                "spec_type": urn if isinstance(urn, str) and len(urn) <= 512 else None,
+                "isOnline": online if isinstance(online, bool) else None,
+                "isShared": shared if isinstance(shared, bool) else (True if row.get("home_id") == "shared" else None),
+            })
+        return devices
 
     def _prepare_device_sync(self, did: str, *, refresh_spec: bool = False):
         # 业务请求前不能调用 login()；凭证失效时，上游 login() 可能进入
@@ -927,7 +1032,7 @@ class MiHomeClient:
         target_did = str(did).strip()
         cache = self._get_prepared_device_cache()
         cached = cache.get(target_did)
-        if cached is not None:
+        if cached is not None and not refresh_spec:
             cached_at, cached_api, cached_device = cached
             if (
                 cached_api is self.api
@@ -974,103 +1079,49 @@ class MiHomeClient:
         # Never guess a missing URN or use a model-only cache for a write.
         # The cloud directory is the authority for specification identity.
         if raw_urn is None or raw_urn == "":
-            raise MiHomeClientError("云端设备缺少规格 URN，请重新同步设备并报告型号")
+            raise MiHomeSpecError("云端设备缺少规格 URN，请重新同步设备")
+        for records in (getattr(self, "_status_snapshots", {}), getattr(self, "_observed_history", {})):
+            record = records.get(target_did)
+            if record and (record["model"], record["spec_type"]) != (model, raw_urn):
+                records.pop(target_did, None)
         spec = (self._load_or_fetch_device_spec_v2(raw_urn, force=True)
                 if refresh_spec else self._load_or_fetch_device_spec_v2(raw_urn))
 
-        device = object.__new__(mijiaDevice)
-        device.api = self.api
-        device.did = str(did)
-        device.model = model
-        device.spec_type = spec.get("spec_type", "")
-        object.__setattr__(device, "_miot_spec_metadata", spec)
-        device.name = (
-            str(device_row.get("name", "")).strip()
-            or str(spec.get("name", "")).strip()
+        device = SimpleNamespace(
+            did=target_did, model=model, spec_type=spec.get("spec_type", raw_urn),
+            name=str(device_row.get("name") or spec.get("name") or "").strip(),
+            _miot_spec_metadata=spec,
         )
-        device.sleep_time = 1.0
-        device.prop_list = {}
-        skipped_properties = 0
-        for prop in spec.get("properties", []):
-            if not isinstance(prop, dict) or not prop.get("name"):
-                continue
-            try:
-                prop_obj = DevProp(prop)
-                if spec.get("version") == 2:
-                    prop_obj.unit = prop.get("unit")
-            except (KeyError, TypeError, ValueError) as exc:
-                skipped_properties += 1
-                logger.debug(
-                    "[MiHome] 跳过不兼容设备属性: "
-                    f"model={model}, error={type(exc).__name__}"
-                )
-                continue
-            base_name = str(prop["name"])
-            prop_name = base_name
-            if prop_name in device.prop_list:
-                method = dict(prop.get("method", {}) or {})
-                prop_name = (
-                    f"{base_name}-{method.get('siid', 'x')}-"
-                    f"{method.get('piid', 'x')}"
-                )
-            device.prop_list[prop_name] = prop_obj
-            if "-" in prop_name:
-                device.prop_list.setdefault(
-                    prop_name.replace("-", "_"),
-                    prop_obj,
-                )
-
-        device.action_list = {}
-        skipped_actions = 0
-        for action in spec.get("actions", []):
-            if not isinstance(action, dict) or not action.get("name"):
-                continue
-            try:
-                action_obj = DevAction(action)
-            except (KeyError, TypeError, ValueError) as exc:
-                skipped_actions += 1
-                logger.debug(
-                    "[MiHome] 跳过不兼容设备动作: "
-                    f"model={model}, error={type(exc).__name__}"
-                )
-                continue
-            base_name = str(action["name"])
-            action_name = base_name
-            if action_name in device.action_list:
-                method = dict(action.get("method", {}) or {})
-                action_name = (
-                    f"{base_name}-{method.get('siid', 'x')}-"
-                    f"{method.get('aiid', 'x')}"
-                )
-            device.action_list[action_name] = action_obj
-
-        if spec.get("version") == 2:
-            # Restore service-qualified legacy names without selecting an
-            # arbitrary bare name where the new spec contains duplicates.
-            for field, lookup in (("properties", device.prop_list), ("actions", device.action_list)):
-                for alias, canonical in service_qualified_aliases(spec[field]).items():
+        for field, member_class, target in (
+            ("properties", DevProp, "prop_list"), ("actions", DevAction, "action_list"),
+        ):
+            rows = spec[field]
+            lookup = {}
+            for row in rows:
+                try:
+                    member = member_class(row)
+                except (KeyError, TypeError, ValueError):
+                    logger.debug(f"[MiHome] 已忽略一个 SDK 不支持的规格成员，model={model}")
+                    continue
+                key = row["name"]
+                lookup[key] = member
+                if field == "properties":
+                    member.unit = row.get("unit")
+                    member.format = row.get("format", row["type"])
+                    member.short_name = row.get("short_name", key)
+                    lookup[self._normalize_key(key)] = member
+            identified = [row for row in rows if "short_name" in row and "service" in row]
+            aliases = service_qualified_aliases(identified)
+            if field == "properties":
+                aliases.update(verified_legacy_properties(model, device.spec_type, identified))
+            for alias, canonical in aliases.items():
+                keys = (alias, self._normalize_key(alias)) if field == "properties" else (alias,)
+                for key in keys:
                     if canonical in lookup:
-                        lookup.setdefault(alias, lookup[canonical])
-                        if field == "properties":
-                            lookup.setdefault(alias.replace("-", "_"), lookup[canonical])
-
-            if model == SPEAKER_MODEL:
-                aliases = verified_legacy_properties(model, spec["properties"])
-                for alias in ("mute", "microphone-mute"):
-                    canonical = aliases.get(alias)
-                    target = device.prop_list.get(canonical) if canonical else None
-                    for key in {alias, alias.replace("-", "_")}:
-                        if target is None:
-                            device.prop_list.pop(key, None)
-                        else:
-                            device.prop_list[key] = target
-
-        if skipped_properties or skipped_actions:
-            logger.warning(
-                "[MiHome] 设备规格包含不兼容项，已跳过: "
-                f"model={model}, properties={skipped_properties}, "
-                f"actions={skipped_actions}"
-            )
+                        lookup[key] = lookup[canonical]
+                    else:
+                        lookup.pop(key, None)
+            setattr(device, target, lookup)
 
         # A prepared object cannot outlive the source directory identity.
         cache[target_did] = (min(directory_stamp, time.monotonic()), self.api, device)
@@ -1245,6 +1296,9 @@ class MiHomeClient:
             "last_shared_error": state.get("last_shared_error", ""),
             "last_control_error": state.get("last_control_error", ""),
             "last_control_device": state.get("last_control_device", ""),
+            "last_control_status": state.get("last_control_status") or (
+                "failed" if state.get("last_control_error") else "unknown"
+            ),
             "last_scene_error": state.get("last_scene_error", ""),
             "last_scene_name": state.get("last_scene_name", ""),
             "scene_cache_updated_at": state.get("scene_cache_updated_at", ""),
@@ -1272,17 +1326,6 @@ class MiHomeClient:
                     "本地登录凭证移除失败，请检查文件权限后重试"
                 )
             self._clear_pending_login_state()
-            previous_api = self.api
-            self.api = None
-            previous_session = getattr(previous_api, "session", None)
-            close_session = getattr(previous_session, "close", None)
-            if callable(close_session):
-                try:
-                    close_session()
-                except Exception as exc:
-                    logger.debug(
-                        f"[MiHome] 关闭旧会话失败: {type(exc).__name__}"
-                    )
             self._initialize_api()
 
             state_cleared = self.data_manager.update_state(
@@ -1291,6 +1334,7 @@ class MiHomeClient:
                 last_shared_error="",
                 last_control_error="",
                 last_control_device="",
+                last_control_status="",
                 last_scene_error="",
                 last_scene_name="",
                 scenes=[],
@@ -1659,7 +1703,8 @@ class MiHomeClient:
             )
             raise MiHomeClientError("scene_sync_error") from e
 
-    async def run_scene(self, scene_id: str, home_id: str = "", scene_name: str = "") -> None:
+    async def run_scene(self, scene_id: str, home_id: str = "", scene_name: str = "",
+                        *, authorization_guard=None) -> None:
         self._check_idle()
         self._check_api()
         scene_id = str(scene_id or "").strip()
@@ -1676,25 +1721,34 @@ class MiHomeClient:
 
         try:
             async with self._api_operation():
+                if authorization_guard is not None and not authorization_guard():
+                    raise MiHomeSceneError("scene_permission_changed")
                 logger.info(
                     f"[MiHome] 执行场景: {scene_name or '未命名场景'}"
                 )
-                result = await self._run_sync_call(
-                    self.api.run_scene,
-                    scene_id=scene_id,
-                    home_id=home_id,
-                    warn_after=20.0,
-                    operation="执行场景",
-                )
+                try:
+                    result = await self._run_sync_call(
+                        self.api.run_scene,
+                        scene_id=scene_id,
+                        home_id=home_id,
+                        warn_after=20.0,
+                        operation="执行场景",
+                    )
+                except (asyncio.CancelledError, asyncio.TimeoutError, RequestException, json.JSONDecodeError) as exc:
+                    self._record_control(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
+                    if isinstance(exc, asyncio.CancelledError):
+                        raise
+                    raise MiHomeSceneError("scene_unconfirmed") from exc
                 if result is not True:
+                    self._record_control(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
                     raise MiHomeSceneError("scene_unconfirmed")
-
-            self.data_manager.update_state(
-                last_scene_error="",
-                last_scene_name=scene_name or scene_id,
-                last_control_error="",
-                last_control_device=f"scene:{scene_name or scene_id}",
-            )
+                self.data_manager.update_state(
+                    last_scene_error="",
+                    last_scene_name=scene_name or scene_id,
+                    last_control_error="",
+                    last_control_device=f"scene:{scene_name or scene_id}",
+                    last_control_status=ControlOutcome.CONFIRMED,
+                )
         except Exception as e:
             self._handle_scene_exception(e, scene_name or scene_id)
 
@@ -1783,6 +1837,8 @@ class MiHomeClient:
             }
         except MiHomeDeviceDirectoryError as exc:
             return {"__error__": str(exc)}
+        except MiHomeSpecError as exc:
+            return {"__error__": str(exc)}
         except DeviceGetError:
             return {"__error__": "设备拒绝读取能力菜单"}
         except LoginError:
@@ -1815,11 +1871,12 @@ class MiHomeClient:
             properties.append({
                 "name": bounded(prop["name"]), "service": bounded(prop.get("service")),
                 "description": bounded(prop.get("description")),
-                "type": bounded(prop.get("type")), "access": bounded(prop.get("rw")),
+                "type": bounded(prop.get("format", prop.get("type"))), "access": bounded(prop.get("rw")),
                 "unit": bounded(prop.get("unit"), 32),
                 "range": [v for v in (prop.get("range") or [])[:3] if scalar(v)],
                 "enum": [{"value": v["value"], "label": bounded(v.get("desc_zh_cn") or v.get("description"), 80)}
-                         for v in values[:30] if scalar(v.get("value"))],
+                         for v in values[:30] if scalar(v.get("value")) or isinstance(v.get("value"), str)],
+                "enum_truncated": len(values) > 30,
                 "siid": prop["method"]["siid"], "piid": prop["method"]["piid"],
             })
         for action in spec.get("actions", [])[:100]:
@@ -1828,6 +1885,7 @@ class MiHomeClient:
                 "description": bounded(action.get("description")),
                 "siid": action["method"]["siid"], "aiid": action["method"]["aiid"],
                 "in": list(action.get("in", []))[:16], "out": list(action.get("out", []))[:16],
+                "parameters_truncated": any(len(action.get(key, [])) > 16 for key in ("in", "out")),
             })
         return {"spec_type": bounded(spec.get("spec_type"), 512),
                 "properties": properties, "actions": actions,
@@ -1860,7 +1918,7 @@ class MiHomeClient:
             "water_level", "cleaning_area", "cleaning_time",
         }
 
-    def _remember_status(self, did: str, device: Any, values: dict) -> None:
+    def _remember_status(self, did: str, device: Any, values: dict, metrics: dict) -> None:
         if not values:
             return
         model = getattr(device, "model", "")
@@ -1882,7 +1940,6 @@ class MiHomeClient:
         snapshots.move_to_end(did)
         while len(snapshots) > MAX_STATUS_SNAPSHOTS:
             snapshots.popitem(last=False)
-        metrics = {key: value for key, value in values.items() if key in LOCAL_METRICS}
         if not metrics:
             return
         history = getattr(self, "_observed_history", None)
@@ -1897,7 +1954,7 @@ class MiHomeClient:
         points = record["points"]
         points[:] = [row for row in points if now - 30 * 86400 <= row["timestamp"] <= now]
         # Coalesce repeated reads within one minute; do not synthesize data.
-        if (points and now - points[-1]["timestamp"] < 60
+        if (points and now // 60 == points[-1]["timestamp"] // 60
                 and points[-1]["values"].keys() == metrics.keys()):
             points.pop()
         points.append({"timestamp": now, "values": metrics})
@@ -1913,10 +1970,7 @@ class MiHomeClient:
         self._check_api()
         async with self._api_operation():
             record = getattr(self, "_observed_history", {}).get(did)
-            state = self.data_manager.load_state()
-            if (record is None or record["api"] is not self.api
-                    or state.get("did_to_model", {}).get(did) != record["model"]
-                    or state.get("did_to_spec_type", {}).get(did) != record["spec_type"]):
+            if record is None or record["api"] is not self.api:
                 return {"source": "observed", "points": [], "metrics": []}
             end = int(time.time())
             points = [{"timestamp": row["timestamp"], "values": dict(row["values"])}
@@ -1929,38 +1983,45 @@ class MiHomeClient:
             raise ValueError("云端历史时间范围无效")
         self._check_idle()
         self._check_api()
-        async with self._api_operation():
-            device = await self._run_sync_call(
-                self._prepare_device_sync, did, warn_after=15.0, operation="准备云端统计",
-            )
-            if getattr(device, "model", "") != CLOUD_ENERGY_MODEL:
-                raise MiHomeControlError("statistics_unsupported")
-            spec = getattr(device, "_miot_spec_metadata", {})
-            matches = [
-                row for row in spec.get("properties", [])
-                if row.get("short_name") == "power-consumption"
-                and row.get("method") == CLOUD_ENERGY_METHOD
-                and "r" in row.get("rw", "")
-            ]
-            if len(matches) != 1:
-                raise MiHomeControlError("statistics_schema_mismatch")
-            end = int(time.time())
-            start = end - days * 86400
-            response = await self._run_sync_call(
-                self.api.get_statistics,
-                {"did": did, "key": "7.1", "data_type": "stat_month_v3",
-                 "limit": min(8, days // 30 + 2), "time_start": start, "time_end": end},
-                warn_after=15.0, operation="读取云端月度耗电统计",
-            )
-            try:
-                points = parse_cloud_statistics(response, start, end)
-            except ValueError as exc:
-                raise MiHomeControlError("statistics_response_invalid") from exc
-            # The documented upstream example doesn't establish the statistic
-            # unit or scaling. Preserve the cloud value, not a guessed kWh.
-            return {"source": "cloud", "metric": "power_consumption",
-                    "granularity": "month", "points": points,
-                    "unit": "", "notice": "云端统计原始值；统计单位及倍率尚需实机与米家 App 核对。"}
+        try:
+            async with self._api_operation():
+                device = await self._run_sync_call(
+                    self._prepare_device_sync, did, warn_after=15.0, operation="准备云端统计",
+                )
+                if getattr(device, "model", "") != CLOUD_ENERGY_MODEL:
+                    raise MiHomeControlError("statistics_unsupported")
+                spec = getattr(device, "_miot_spec_metadata", {})
+                matches = [
+                    row for row in spec.get("properties", [])
+                    if row.get("short_name") == "power-consumption"
+                    and row.get("method") == CLOUD_ENERGY_METHOD
+                    and "r" in row.get("rw", "")
+                ]
+                if len(matches) != 1:
+                    raise MiHomeControlError("statistics_schema_mismatch")
+                end = int(time.time())
+                start = end - days * 86400
+                response = await self._run_sync_call(
+                    self.api.get_statistics,
+                    {"did": did, "key": "7.1", "data_type": "stat_month_v3",
+                     "limit": min(8, days // 30 + 2), "time_start": start, "time_end": end},
+                    warn_after=15.0, operation="读取云端月度耗电统计",
+                )
+                try:
+                    points = parse_cloud_statistics(response, start, end)
+                except ValueError as exc:
+                    raise MiHomeControlError("statistics_response_invalid") from exc
+                # The documented upstream example doesn't establish the statistic
+                # unit or scaling. Preserve the cloud value, not a guessed kWh.
+                return {"source": "cloud", "metric": "power_consumption",
+                        "granularity": "month", "points": points,
+                        "unit": "", "notice": "云端统计原始值；统计单位及倍率尚需实机与米家 App 核对。"}
+        except LoginError as exc:
+            raise MiHomeAuthError("login_expired") from exc
+        except DeviceNotFoundError as exc:
+            raise MiHomeControlError("device_not_found") from exc
+        except (APIError, RequestException, asyncio.TimeoutError, json.JSONDecodeError) as exc:
+            raise MiHomeControlError("statistics_request_failed") from exc
 
     async def get_status_snapshot(self, did: str) -> Optional[Dict[str, Any]]:
         """Admin-facing, in-memory last observation; never a live LLM result."""
@@ -1973,10 +2034,6 @@ class MiHomeClient:
                 return None
             if not 0 <= time.monotonic() - snapshot["monotonic"] <= STATUS_SNAPSHOT_TTL:
                 snapshots.pop(did, None)
-                return None
-            state = self.data_manager.load_state()
-            if (state.get("did_to_model", {}).get(did) != snapshot["model"]
-                    or state.get("did_to_spec_type", {}).get(did) != snapshot["spec_type"]):
                 return None
             return {"captured_at": snapshot["captured_at"],
                     "states": dict(snapshot["values"]), "is_snapshot": True}
@@ -2053,6 +2110,7 @@ class MiHomeClient:
                     readable_keys = self._dynamic_safe_read_keys(device)
                 if readable_keys:
                     snapshot_values = {}
+                    metrics = {}
                     normalized_targets = list(
                         dict.fromkeys(self._normalize_key(k) for k in readable_keys if k)
                     )
@@ -2127,14 +2185,17 @@ class MiHomeClient:
                                     device, norm_k, prop_info, item["value"],
                                 )
                                 raw_value = item["value"]
-                                if (self._snapshot_key_safe(norm_k)
+                                short_name = self._normalize_key(getattr(prop_info, "short_name", norm_k))
+                                if (self._snapshot_key_safe(short_name)
                                         and type(raw_value) in (bool, int, float)
                                         and (type(raw_value) is not float or math.isfinite(raw_value))):
                                     snapshot_values[norm_k] = result["readable"][norm_k]
+                                    if short_name in LOCAL_METRICS:
+                                        metrics[norm_k] = result["readable"][norm_k]
                             except (TypeError, ValueError, OverflowError):
                                 result["readable_keys"].append(norm_k)
 
-                    self._remember_status(did, device, snapshot_values)
+                    self._remember_status(did, device, snapshot_values, metrics)
                     return result
 
                 return result
@@ -2148,6 +2209,8 @@ class MiHomeClient:
                 )
             }
         except MiHomeDeviceDirectoryError as exc:
+            return {"__error__": str(exc)}
+        except MiHomeSpecError as exc:
             return {"__error__": str(exc)}
         except DeviceGetError:
             return {"__error__": "设备拒绝读取状态"}
@@ -2173,7 +2236,7 @@ class MiHomeClient:
         did: str,
         is_on: bool,
         device_name: str = "",
-    ) -> bool:
+    ) -> ControlOutcome:
         return await self.set_property(did, "on", is_on, device_name)
 
     @staticmethod
@@ -2183,7 +2246,8 @@ class MiHomeClient:
         ):
             raise MiHomeControlError("device_model_changed")
 
-    async def preflight_properties(self, did: str, operations: list[dict], *, expected_model: str) -> None:
+    async def preflight_properties(self, did: str, operations: list[dict], *,
+                                   expected_model: str) -> list[PreparedProperty]:
         """Validate the entire batch against the live schema before any write."""
         self._check_idle()
         self._check_api()
@@ -2192,14 +2256,34 @@ class MiHomeClient:
                                                warn_after=15.0, operation="校验控制批次")
             self._check_expected_device(device, expected_model)
             seen = set()
+            plans = []
             for item in operations:
                 method = self._build_property_method(device, did, item["property"], item["value"])
                 identity = (method["siid"], method["piid"])
                 if identity in seen:
                     raise MiHomeControlError("duplicate_property_identity")
                 seen.add(identity)
+                plans.append(PreparedProperty(
+                    self.api, getattr(self, "_login_generation", 0),
+                    getattr(device, "_miot_spec_metadata", None), method,
+                ))
+            return plans
 
-    async def verify_property_state(self, did: str, prop: str, value: Any, *, expected_model: str) -> str:
+    def _verified_property_method(self, device: Any, did: str, prop: str, value: Any,
+                                  plan: PreparedProperty | None) -> dict:
+        if plan is not None and (
+            plan.api is not self.api
+            or plan.generation != getattr(self, "_login_generation", 0)
+            or plan.spec is not getattr(device, "_miot_spec_metadata", None)
+        ):
+            raise MiHomeControlError("control_target_changed")
+        method = self._build_property_method(device, did, prop, value)
+        if plan is not None and plan.request != method:
+            raise MiHomeControlError("control_target_changed")
+        return method
+
+    async def verify_property_state(self, did: str, prop: str, value: Any, *, expected_model: str,
+                                    prepared: PreparedProperty | None = None, authorization_guard=None) -> str:
         """Single optional readback; never retry a write or disclose the observed value."""
         self._check_idle()
         self._check_api()
@@ -2207,7 +2291,9 @@ class MiHomeClient:
             device = await self._run_sync_call(self._prepare_device_sync, did,
                                                warn_after=15.0, operation="准备状态复核")
             self._check_expected_device(device, expected_model)
-            method = self._build_property_method(device, did, prop, value)
+            method = self._verified_property_method(device, did, prop, value, prepared)
+            if authorization_guard is not None and not authorization_guard():
+                return "unavailable"
             info = device.prop_list[prop]
             readable, _ = self._parse_rw_field(getattr(info, "rw", None))
             if not readable:
@@ -2235,7 +2321,8 @@ class MiHomeClient:
         value: Any,
         device_name: str = "",
         *, expected_model: str | None = None, authorization_guard=None,
-    ) -> bool:
+        prepared: PreparedProperty | None = None,
+    ) -> ControlOutcome:
         self._check_idle()
         self._check_api()
         try:
@@ -2251,23 +2338,19 @@ class MiHomeClient:
                     operation="准备属性控制",
                 )
                 self._check_expected_device(device, expected_model)
-                method = self._build_property_method(
+                method = self._verified_property_method(
                     device,
                     did,
                     prop,
                     value,
+                    prepared,
                 )
                 if authorization_guard is not None and not authorization_guard():
                     raise MiHomeControlError("control_permission_changed")
-                response = await self._run_sync_call(
-                    self.api.set_devices_prop,
-                    method,
-                    warn_after=15.0,
-                    operation="下发属性控制",
+                outcome, _ = await self._send_control(
+                    self.api.set_devices_prop, method, device_name or did, "下发属性控制",
                 )
-                confirmed = self._validate_action_response(response)
-            self.data_manager.update_state(last_control_error="", last_control_device=device_name or did)
-            return confirmed
+                return outcome
         except Exception as e:
             self._handle_control_exception(e, device_name or did)
 
@@ -2277,7 +2360,7 @@ class MiHomeClient:
         action: str,
         device_name: str = "",
         *, expected_model: str | None = None, authorization_guard=None,
-    ) -> bool:
+    ) -> ControlOutcome:
         self._check_idle()
         self._check_api()
         try:
@@ -2294,17 +2377,15 @@ class MiHomeClient:
                 )
                 self._check_expected_device(device, expected_model)
                 method = self._build_action_method(device, did, action)
+                definition = self._action_definition(device, method)
+                if definition and definition.get("in"):
+                    raise MiHomeControlError("action_requires_parameters")
                 if authorization_guard is not None and not authorization_guard():
                     raise MiHomeControlError("control_permission_changed")
-                response = await self._run_sync_call(
-                    self.api.run_action,
-                    method,
-                    warn_after=15.0,
-                    operation="下发设备动作",
+                outcome, _ = await self._send_control(
+                    self.api.run_action, method, device_name or did, "下发设备动作",
                 )
-                confirmed = self._validate_action_response(response)
-            self.data_manager.update_state(last_control_error="", last_control_device=device_name or did)
-            return confirmed
+                return outcome
         except Exception as e:
             self._handle_control_exception(e, device_name or did)
 
@@ -2315,7 +2396,7 @@ class MiHomeClient:
         in_params: List[Dict[str, Any]],
         device_name: str = "",
         *, expected_model: str | None = None, authorization_guard=None,
-    ) -> bool:
+    ) -> ControlOutcome:
         """按 MIoT ``in`` 数组执行已验证过参数结构的动作。"""
 
         self._check_idle()
@@ -2338,11 +2419,9 @@ class MiHomeClient:
                     raise MiHomeControlError("control_permission_changed")
                 # Normalize the existing Tool's legacy PIID/value argument to v5's
                 # documented single-text input; also identify qualified aliases.
-                actions = getattr(device, "_miot_spec_metadata", {}).get("actions", [])
-                is_broadcast = action == "play-text" or any(
-                    row.get("short_name") == "play-text"
-                    and row.get("method") == {"siid": method["siid"], "aiid": method["aiid"]}
-                    for row in actions
+                definition = self._action_definition(device, method)
+                is_broadcast = action == "play-text" or (
+                    definition and definition.get("short_name") == "play-text"
                 )
                 if is_broadcast:
                     verified = self._verified_broadcast_method(device, did)
@@ -2353,19 +2432,24 @@ class MiHomeClient:
                     self._reserve_broadcast(did)
                     method["in"] = [message]
                 else:
-                    method["in"] = in_params
-                response = await self._run_sync_call(
-                    self.api.run_action,
-                    method,
-                    warn_after=15.0,
-                    operation="下发带参动作",
+                    expected = definition.get("in", []) if definition else []
+                    if (not isinstance(in_params, list) or len(in_params) != len(expected)
+                            or any(not isinstance(item, dict) or set(item) != {"piid", "value"}
+                                   or type(item["piid"]) is not int or item["piid"] != piid
+                                   for piid, item in zip(expected, in_params))):
+                        raise MiHomeControlError("action_signature_mismatch")
+                    inputs = {prop.method["piid"]: prop for prop in device.prop_list.values()
+                              if prop.method["siid"] == method["siid"]}
+                    if any(piid not in inputs for piid in expected):
+                        raise MiHomeControlError("action_signature_mismatch")
+                    method["in"] = [
+                        {"piid": item["piid"], "value": self._coerce_property_value(inputs[item["piid"]], item["value"])}
+                        for item in in_params
+                    ]
+                outcome, _ = await self._send_control(
+                    self.api.run_action, method, device_name or did, "下发带参动作",
                 )
-                confirmed = self._validate_action_response(response)
-            self.data_manager.update_state(
-                last_control_error="",
-                last_control_device=device_name or did,
-            )
-            return confirmed
+                return outcome
         except Exception as e:
             self._handle_control_exception(e, device_name or did)
 
@@ -2404,7 +2488,8 @@ class MiHomeClient:
             raise MiHomeControlError("speaker_rate_limited")
         cooldowns[did] = now
 
-    async def broadcast_text(self, did: str, text: str, device_name: str = "", *, authorization_guard=None) -> bool:
+    async def broadcast_text(self, did: str, text: str, device_name: str = "", *,
+                             authorization_guard=None) -> ControlOutcome:
         """Only the verified play-text action, never execute-text-directive."""
         text = validate_broadcast(text)
         self._check_idle()
@@ -2420,12 +2505,10 @@ class MiHomeClient:
                 self._reserve_broadcast(did)
                 # Upstream v5 speaker_play uses a plain single string in MIoT in.
                 method["in"] = [text]
-                response = await self._run_sync_call(
-                    self.api.run_action, method, warn_after=15.0, operation="文本播报",
+                outcome, _ = await self._send_control(
+                    self.api.run_action, method, device_name or did, "文本播报",
                 )
-                confirmed = self._validate_action_response(response)
-            self.data_manager.update_state(last_control_error="", last_control_device=device_name or did)
-            return confirmed
+                return outcome
         except Exception as exc:
             self._handle_control_exception(exc, device_name or did)
 
@@ -2461,26 +2544,17 @@ class MiHomeClient:
                     raise MiHomeControlError("camera_stream_schema_mismatch") from exc
                 if (method.get("siid"), method.get("aiid")) != (4, 1 if start else 2):
                     raise MiHomeControlError("camera_stream_schema_mismatch")
+                definition = self._action_definition(device, method)
+                if definition is not None and definition.get("in") != ([2] if start else []):
+                    raise MiHomeControlError("camera_stream_schema_mismatch")
                 if start:
                     method["in"] = [1]
-                response = await self._run_sync_call(
-                    self.api.run_action,
-                    method,
-                    warn_after=15.0,
-                    operation="更新摄像头取流",
+                outcome, response = await self._send_control(
+                    self.api.run_action, method, device_name, "更新摄像头取流",
                 )
-                if (
-                    not isinstance(response, dict)
-                    or type(response.get("code")) not in (int, str)
-                    or not self._validate_action_response(response)
-                ):
+                if not isinstance(response, dict) or not outcome:
                     raise MiHomeControlError("camera_stream_unconfirmed")
-                url = self._read_camera_hls_url(response) if start else None
-            self.data_manager.update_state(
-                last_control_error="",
-                last_control_device=device_name,
-            )
-            return url
+                return self._read_camera_hls_url(response) if start else None
         except Exception as e:
             self._handle_control_exception(e, device_name)
 
@@ -2522,61 +2596,47 @@ class MiHomeClient:
             )
             raise MiHomeSceneError("internal_error") from e
 
-    def _handle_control_exception(self, e: Exception, device_name: str):
-        if isinstance(e, MiHomeAuthError):
-            raise e
-        if isinstance(e, asyncio.TimeoutError):
-            self.data_manager.update_state(last_control_error="控制超时", last_control_device=device_name)
-            raise MiHomeClientError("下发控制指令超时，请检查网络或设备状态") from e
-        elif isinstance(e, json.JSONDecodeError):
-            self.data_manager.update_state(
-                last_control_error="米家云端返回的数据无效",
-                last_control_device=device_name,
-            )
-            raise MiHomeControlError("cloud_no_response") from e
-        elif isinstance(e, LoginError):
-            self.data_manager.update_state(last_control_error="鉴权过期", last_control_device=device_name)
-            raise MiHomeAuthError("login_expired") from e
-        elif isinstance(e, DeviceNotFoundError):
-            self.data_manager.update_state(last_control_error="DID不存在", last_control_device=device_name)
-            raise MiHomeControlError("device_not_found") from e
-        elif isinstance(e, MiHomeDeviceDirectoryError):
-            self.data_manager.update_state(
-                last_control_error="设备目录响应异常",
-                last_control_device=device_name,
-            )
-            raise MiHomeControlError("device_directory_error") from e
-        elif isinstance(e, (DeviceSetError, DeviceActionError)):
-            self.data_manager.update_state(last_control_error="设备拒绝", last_control_device=device_name)
-            raise MiHomeControlError("device_rejected") from e
-        elif isinstance(e, MiHomeControlError):
-            self.data_manager.update_state(
-                last_control_error=str(e),
-                last_control_device=device_name,
-            )
-            raise
-        elif isinstance(e, APIError):
-            self.data_manager.update_state(last_control_error="云端拒绝", last_control_device=device_name)
-            raise MiHomeClientError("cloud_api_error") from e
-        elif isinstance(e, SSLError):
-            self.data_manager.update_state(last_control_error="SSL 通信异常", last_control_device=device_name)
-            raise MiHomeClientError("ssl_error") from e
-        elif isinstance(e, RequestException):
-            self.data_manager.update_state(last_control_error=f"网络异常: {type(e).__name__}", last_control_device=device_name)
-            raise MiHomeClientError(f"网络请求失败: {type(e).__name__}") from e
-        elif isinstance(e, ValueError):
-            self.data_manager.update_state(
-                last_control_error="参数或设备能力不匹配",
-                last_control_device=device_name,
-            )
-            raise MiHomeControlError("invalid_value_or_capability") from e
+    def _handle_control_exception(self, error: Exception, device_name: str):
+        if isinstance(error, MiHomeAuthError):
+            raise error
+        if isinstance(error, MiHomeControlError):
+            reason = str(error)
+            if reason in {"operation_outcome_unknown", "camera_stream_unconfirmed"}:
+                # The request already recorded its uncertain outcome.
+                raise error
+            if reason == "camera_stream_invalid_url":
+                self._record_control(device_name, ControlOutcome.CONFIRMED, reason)
+                raise error
+            self._record_control(device_name, "failed", reason)
+            raise error
+        if isinstance(error, MiHomeSpecError):
+            self._record_control(device_name, "failed", str(error))
+            raise error
+        if isinstance(error, LoginError):
+            message, public_error = "鉴权过期", MiHomeAuthError("login_expired")
+        elif isinstance(error, DeviceNotFoundError):
+            message, public_error = "DID 不存在", MiHomeControlError("device_not_found")
+        elif isinstance(error, MiHomeDeviceDirectoryError):
+            message, public_error = "设备目录响应异常", MiHomeControlError("device_directory_error")
+        elif isinstance(error, (DeviceSetError, DeviceActionError)):
+            message, public_error = "设备拒绝", MiHomeControlError("device_rejected")
+        elif isinstance(error, APIError):
+            message, public_error = "云端拒绝", MiHomeClientError("cloud_api_error")
+        elif isinstance(error, asyncio.TimeoutError):
+            message = "准备控制请求超时"
+            public_error = MiHomeClientError(message)
+        elif isinstance(error, RequestException):
+            message = f"网络请求失败: {type(error).__name__}"
+            public_error = MiHomeClientError(message)
+        elif isinstance(error, json.JSONDecodeError):
+            message, public_error = "米家云端返回的数据无效", MiHomeControlError("cloud_no_response")
+        elif isinstance(error, ValueError):
+            message, public_error = "参数或设备能力不匹配", MiHomeControlError("invalid_value_or_capability")
         else:
-            logger.error(f"[MiHome] 控制异常: type={type(e).__name__}")
-            self.data_manager.update_state(
-                last_control_error=f"内部错误: {type(e).__name__}",
-                last_control_device=device_name,
-            )
-            raise MiHomeControlError("internal_error") from e
+            logger.error(f"[MiHome] 控制异常: type={type(error).__name__}")
+            message, public_error = "内部错误", MiHomeControlError("internal_error")
+        self._record_control(device_name, "failed", message)
+        raise public_error from error
 
     async def terminate(self):
         async with self._api_lock:
@@ -2587,15 +2647,7 @@ class MiHomeClient:
                 return
             self._login_generation = getattr(self, "_login_generation", 0) + 1
             self._login_status = LOGIN_IDLE
-            session = getattr(self.api, "session", None)
-            close_session = getattr(session, "close", None)
-            if callable(close_session):
-                try:
-                    close_session()
-                except Exception as exc:
-                    logger.warning(
-                        f"[MiHome] 关闭云端会话失败: {type(exc).__name__}"
-                    )
+            self._close_session(getattr(self.api, "session", None))
             self._clear_prepared_device_cache()
             self._status_snapshots = OrderedDict()
             self._observed_history = OrderedDict()

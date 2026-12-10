@@ -11,15 +11,18 @@ import re
 from collections import Counter
 from typing import Any
 
-SPEC_VERSION = 2
+# Cache schema version. The upstream protocol remains MIoT v2.
+SPEC_VERSION = 3
 SPEC_URL = "https://miot-spec.org/miot-spec-v2/instance"
 _URN = re.compile(
     r"urn:miot-spec-v2:device:[a-zA-Z0-9][a-zA-Z0-9-]*:"
     r"[0-9a-fA-F]{8}:[a-zA-Z0-9][a-zA-Z0-9._-]*:[0-9]+"
     r"(?::[a-zA-Z0-9][a-zA-Z0-9._-]*)*"
 )
-_SHORT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9-]*")
-_NUMERIC = re.compile(r"(u?int)(?:8|16|32|64)?")
+_SHORT = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+_MEMBER_NAMESPACE = re.compile(r"(?:miot-spec-v2|[a-zA-Z0-9][a-zA-Z0-9._-]*-spec)")
+_TYPE_ID = re.compile(r"[0-9a-fA-F]{8}")
+_NUMERIC = re.compile(r"(u?int)(8|16|32|64)?")
 
 class SpecError(ValueError):
     """A missing, mismatched or malformed public specification."""
@@ -41,11 +44,14 @@ def device_type(urn: str) -> str:
 
 
 def _short(value: Any, kind: str) -> str:
-    if not isinstance(value, str):
+    # The official API also returns manufacturer members inside standard devices.
+    if not isinstance(value, str) or len(value) > 512:
         raise SpecError("Invalid specification member type")
     parts = value.split(":")
-    if (len(parts) < 5 or parts[:3] != ["urn", "miot-spec-v2", kind]
-            or not _SHORT.fullmatch(parts[3])):
+    if (len(parts) < 5 or parts[0] != "urn" or parts[2] != kind
+            or not _MEMBER_NAMESPACE.fullmatch(parts[1])
+            or not _SHORT.fullmatch(parts[3]) or not _TYPE_ID.fullmatch(parts[4])
+            or any(not _SHORT.fullmatch(part) for part in parts[5:])):
         raise SpecError("Invalid specification member type")
     return parts[3]
 
@@ -81,8 +87,26 @@ def _name_members(rows: list[dict], iid_key: str) -> None:
         if counts[row["name"]] > 1:
             row["name"] = f"{row['name']}-{row['method'][iid_key]}"
     # Literal short names can collide with generated names.
-    if len({row["name"] for row in rows}) != len(rows):
+    if len({_key(row["name"]) for row in rows}) != len(rows):
         raise SpecError("Ambiguous specification member names")
+
+
+def _key(name: str) -> str:
+    return name.lower().replace("_", "-")
+
+
+def property_type(fmt: str) -> str:
+    numeric = _NUMERIC.fullmatch(fmt)
+    return numeric.group(1) if numeric else fmt
+
+
+def integer_bounds(fmt: str) -> tuple[int, int] | None:
+    match = _NUMERIC.fullmatch(fmt)
+    if match is None or match[2] is None:
+        return None
+    signed = match[1] == "int"
+    bits = int(match[2])
+    return (-(1 << (bits - 1)), (1 << (bits - 1)) - 1) if signed else (0, (1 << bits) - 1)
 
 
 def valid_property_metadata(row: dict) -> bool:
@@ -142,8 +166,6 @@ def normalize_spec(urn: str, document: Any) -> dict:
             fmt = prop.get("format")
             if not isinstance(fmt, str):
                 raise SpecError("Invalid property format")
-            numeric = _NUMERIC.fullmatch(fmt)
-            prop_type = numeric.group(1) if numeric else fmt
             access = prop.get("access", [])
             if not isinstance(access, list) or any(not isinstance(x, str) for x in access):
                 raise SpecError("Invalid property access")
@@ -157,7 +179,9 @@ def normalize_spec(urn: str, document: Any) -> dict:
             ]
             properties.append({
                 "name": short, "short_name": short, "service": service_name,
-                "description": _description(prop), "type": prop_type,
+                "type_urn": prop["type"], "service_urn": service["type"],
+                "description": _description(prop), "type": property_type(fmt), "format": fmt,
+                "access": access,
                 "rw": ("r" if "read" in access else "") + ("w" if "write" in access else ""),
                 "range": prop.get("value-range"), "value-list": value_list or None,
                 "unit": prop.get("unit"), "method": {"siid": siid, "piid": piid},
@@ -175,15 +199,58 @@ def normalize_spec(urn: str, document: Any) -> dict:
                 raise SpecError("Invalid action signature")
             actions.append({
                 "name": short, "short_name": short, "service": service_name,
+                "type_urn": action["type"], "service_urn": service["type"],
                 "description": _description(action), "in": inputs, "out": outputs,
                 "method": {"siid": siid, "aiid": aiid},
             })
-    if any(not valid_property_metadata(row) for row in properties):
-        raise SpecError("Invalid property metadata")
     _name_members(properties, "piid")
     _name_members(actions, "aiid")
-    return {"version": SPEC_VERSION, "spec_type": urn,
+    spec = {"version": SPEC_VERSION, "spec_type": urn,
             "name": _description(document), "properties": properties, "actions": actions}
+    validate_spec(spec, urn)
+    return spec
+
+
+def validate_spec(spec: Any, urn: str) -> None:
+    """Apply the same identity and shape checks to new and cached specifications."""
+    if (not isinstance(spec, dict) or spec.get("version") != SPEC_VERSION
+            or spec.get("spec_type") != validate_urn(urn)
+            or not isinstance(spec.get("name"), str)):
+        raise SpecError("Invalid normalized specification identity")
+    prop_ids: dict[int, set[int]] = {}
+    services: dict[int, str] = {}
+    for field, kind, iid_key in (("properties", "property", "piid"), ("actions", "action", "aiid")):
+        names: set[str] = set()
+        ids: set[tuple[int, int]] = set()
+        for row in _rows(spec, field):
+            name = row.get("name")
+            method = row.get("method")
+            if (not isinstance(name, str) or not _SHORT.fullmatch(name) or _key(name) in names
+                    or not isinstance(row.get("description"), str)
+                    or row.get("short_name") != _short(row.get("type_urn"), kind)
+                    or row.get("service") != _short(row.get("service_urn"), "service")
+                    or not isinstance(method, dict) or set(method) != {"siid", iid_key}):
+                raise SpecError("Invalid normalized specification member")
+            siid, iid = _iid(method["siid"]), _iid(method[iid_key])
+            if (siid, iid) in ids or services.setdefault(siid, row["service_urn"]) != row["service_urn"]:
+                raise SpecError("Conflicting specification member ID")
+            names.add(_key(name))
+            ids.add((siid, iid))
+            if kind == "property":
+                fmt = row.get("format")
+                access = row.get("access")
+                if (not isinstance(fmt, str) or row.get("type") != property_type(fmt)
+                        or not isinstance(access, list) or any(not isinstance(value, str) for value in access)
+                        or row.get("rw") != ("r" if "read" in access else "") + ("w" if "write" in access else "")
+                        or not valid_property_metadata(row)):
+                    raise SpecError("Invalid property metadata")
+                prop_ids.setdefault(siid, set()).add(iid)
+            else:
+                for direction in ("in", "out"):
+                    refs = row.get(direction)
+                    if (not isinstance(refs, list) or any(type(ref) is not int for ref in refs)
+                            or len(refs) != len(set(refs)) or not set(refs) <= prop_ids.get(siid, set())):
+                        raise SpecError("Invalid action property reference")
 
 
 def resolve_member(rows: list[dict], name: str, *, expected_method: dict | None = None) -> dict:
@@ -192,10 +259,10 @@ def resolve_member(rows: list[dict], name: str, *, expected_method: dict | None 
     An existing trusted profile may supply an expected method for a legacy short
     name. A name and expected method must both match; IDs alone are insufficient.
     """
-    key = name.replace("_", "-")
+    key = _key(name)
     matches = [
         row for row in rows
-        if key in (row["name"], row["short_name"], f"{row['service']}-{row['short_name']}")
+        if key in {_key(row["name"]), _key(row["short_name"]), _key(f"{row['service']}-{row['short_name']}")}
         and (expected_method is None or row["method"] == expected_method)
     ]
     if len(matches) != 1:
@@ -209,12 +276,12 @@ def service_qualified_aliases(rows: list[dict]) -> dict[str, str]:
     The ambiguous bare short name stays unavailable. Never overwrite a
     canonical key, including a real short name that happens to look prefixed.
     """
-    canonical = {row["name"] for row in rows}
-    qualified = Counter(f"{row['service']}-{row['short_name']}" for row in rows)
+    reserved = {_key(row[name]) for row in rows for name in ("name", "short_name")}
+    qualified = Counter(_key(f"{row['service']}-{row['short_name']}") for row in rows)
     return {
         key: row["name"]
         for row in rows
-        if (key := f"{row['service']}-{row['short_name']}") not in canonical
+        if (key := _key(f"{row['service']}-{row['short_name']}")) not in reserved
         and qualified[key] == 1
     }
 
@@ -225,18 +292,51 @@ def denied_action_name(action: Any) -> bool:
     return re.search(r"(?:^|-)(?:execute-text-directive|tv-switchon)(?:-\d+){0,2}$", name) is not None
 
 
-def verified_legacy_properties(model: str, rows: list[dict]) -> dict[str, str]:
-    """Known OH2P identities from the public model specification, never first-match."""
-    if model != "xiaomi.wifispeaker.oh2p":
+# v8.2.1 keys whose unqualified names must not follow the server's member order.
+# Each binding was checked against the legacy model and the listed official URNs.
+_LEGACY_PROPERTIES = {
+    "cuco.plug.v3": ("outlet:0000A002:cuco-v3", (1, 2), (
+        ("on", "switch", "on", 2, 1, "bool", "rw"),
+    )),
+    "viomi.aircondition.y71": ("air-conditioner:0000A004:viomi-y71", (1,), (
+        ("on", "air-conditioner", "on", 2, 1, "bool", "rw"),
+    )),
+    "xiaomi.router.r4av2": ("router:0000A036:xiaomi-r4av2", (1,), (
+        ("wifi-ssid", "wifi", "wifi-ssid", 3, 1, "string", "r"),
+        ("encrypted-strength", "wifi", "encrypted-strength", 3, 5, "uint8", "r"),
+        ("signal-strength", "wifi", "signal-strength", 3, 6, "uint8", "r"),
+        ("wifi-channel", "wifi", "wifi-channel", 3, 7, "uint8", "r"),
+        ("wifi-bandwidth", "wifi", "wifi-bandwidth", 3, 8, "uint8", "r"),
+    )),
+    "xiaomi.vacuum.ov21cn": ("vacuum:0000A006:xiaomi-ov21cn", (1, 2), (
+        ("detergent-self-delivery", "vacuum", "detergent-self-delivery", 2, 59, "bool", "rw"),
+        ("brush-life-level", "brush-cleaner", "brush-life-level", 12, 1, "uint8", "r"),
+        ("brush-left-time", "brush-cleaner", "brush-left-time", 12, 2, "uint16", "r"),
+    )),
+    "xiaomi.wifispeaker.oh2p": ("speaker:0000A015:xiaomi-oh2p", (1, 2), (
+        ("mute", "speaker", "mute", 2, 2, "bool", "rw"),
+        ("microphone-mute", "microphone", "mute", 4, 1, "bool", "rw"),
+    )),
+}
+
+
+def verified_legacy_properties(model: str, urn: str, rows: list[dict]) -> dict[str, str | None]:
+    """Return the verified canonical key, or block a reserved alias on mismatch."""
+    profile = _LEGACY_PROPERTIES.get(model)
+    if profile is None:
         return {}
-    result = {}
-    for alias, service, siid, piid in (
-        ("mute", "speaker", 2, 2),
-        ("microphone-mute", "microphone", 4, 1),
-    ):
-        matches = [row for row in rows if row.get("short_name") == "mute"
-                   and row.get("service") == service and row.get("type") == "bool"
-                   and row.get("method") == {"siid": siid, "piid": piid}]
-        if len(matches) == 1:
-            result[alias] = matches[0]["name"]
-    return result
+    device_urn, revisions, bindings = profile
+    supported = urn in {f"urn:miot-spec-v2:device:{device_urn}:{revision}" for revision in revisions}
+    aliases: dict[str, str | None] = {}
+    for alias, service, short, siid, piid, fmt, access in bindings:
+        aliases[alias] = None
+        if not supported:
+            continue
+        try:
+            row = resolve_member(rows, f"{service}-{short}", expected_method={"siid": siid, "piid": piid})
+        except SpecError:
+            continue
+        if (row["service"] == service and row["short_name"] == short
+                and row["format"] == fmt and all(mode in row["rw"] for mode in access)):
+            aliases[alias] = row["name"]
+    return aliases

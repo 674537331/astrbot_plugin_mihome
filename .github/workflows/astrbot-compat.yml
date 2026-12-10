@@ -58,5 +58,10 @@ jobs:
           PY
       - name: Check management page JavaScript syntax
         run: node --check pages/mihome/app.js
+      - name: Exercise management page controls
+        if: matrix.astrbot == '4.30.2'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/mihome-webui" --ignore-scripts --no-audit --no-fund jsdom@26.1.0
+          NODE_PATH="$RUNNER_TEMP/mihome-webui/node_modules" node --test tests/webui_dom.test.cjs
       - name: Run offline plugin regression suite
         run: python -m pytest -q

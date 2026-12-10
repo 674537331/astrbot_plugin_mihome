@@ -48,7 +48,7 @@ class MiotV2Tests(unittest.TestCase):
 
     def test_unit_range_and_action_signature_preserved(self):
         result = adapter.normalize_spec(URN, fixture())
-        self.assertEqual(result["version"], 2)
+        self.assertEqual(result["version"], adapter.SPEC_VERSION)
         props = {row["name"]: row for row in result["properties"]}
         self.assertEqual(props["brightness"]["unit"], "percentage")
         self.assertEqual(props["brightness"]["range"], [1, 100, 1])

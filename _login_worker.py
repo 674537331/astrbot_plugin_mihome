@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 import base64
+from functools import partial
 import sys
 import os
 import stat
@@ -7,6 +8,7 @@ from pathlib import Path
 from urllib import parse
 
 from _upstream_logs import silence_mijiaapi_logs
+from _auth_storage import save_auth_data
 
 WORKER_QR_PAYLOAD_START = "[WORKER_QR_LOGIN_URL]"
 WORKER_QR_PAYLOAD_END = "[/WORKER_QR_LOGIN_URL]"
@@ -135,6 +137,7 @@ def main():
         ):
             raise RuntimeError("凭证目录权限加固未生效")
         api = mijiaAPI(auth_path)
+        api._save_auth_data = partial(save_auth_data, api)
         print("[WORKER] API 实例已创建，正在请求小米服务器...", flush=True)
         _login_with_direct_qr(api)
         if is_link_or_reparse_point(auth_file) or not auth_file.is_file():

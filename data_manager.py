@@ -115,6 +115,7 @@ class MiHomeDataManager:
             patterns = (
                 f"{self.state_path.name}.corrupt-*",
                 ".state-*.tmp",
+                ".auth-*.tmp",
             )
             for pattern in patterns:
                 for backup_path in self.data_dir.glob(pattern):

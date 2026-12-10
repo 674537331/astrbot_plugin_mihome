@@ -22,12 +22,16 @@ def speaker_settings(config: Any) -> dict:
     allowed = list(dict.fromkeys(
         did for did in allowed if isinstance(did, str) and _DID.fullmatch(did)
     ))[:MAX_BROADCAST_DEVICES]
-    return {"enable": raw.get("enable") is True, "allowed_devices": allowed}
+    account = raw.get("account")
+    if not isinstance(account, str) or not re.fullmatch(r"[0-9a-f]{64}", account):
+        account = ""
+    return {"enable": raw.get("enable") is True, "allowed_devices": allowed, "account": account}
 
 
-def speaker_allowed(config: Any, did: str, model: str) -> bool:
+def speaker_allowed(config: Any, did: str, model: str, account: str) -> bool:
     settings = speaker_settings(config)
-    return (settings["enable"] and model == SPEAKER_MODEL
+    return (bool(account) and account == settings["account"]
+            and settings["enable"] and model == SPEAKER_MODEL
             and did in settings["allowed_devices"])
 
 

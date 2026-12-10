@@ -11,9 +11,11 @@ from astrbot.api import logger, AstrBotConfig
 
 from .data_manager import MiHomeDataManager
 from .speaker_policy import speaker_allowed, validate_broadcast
-from .control_tools import MiHomeControlTools, is_denied_device_action
+from .control_tools import MiHomeControlTools, is_denied_device_action, scene_tool_settings
 from .web_api import MiHomeWebAPI, WebAPIError
 from .mihome_client import (
+    ControlOutcome,
+    MiHomeSpecError,
     MiHomeClient,
     MiHomeAuthError,
     MiHomeControlError,
@@ -128,6 +130,7 @@ class MiHomeControlPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
         self.config = config if config is not None else {}
+        self.config["scene_tool"] = scene_tool_settings(self.config)
         self.data_manager = MiHomeDataManager(PLUGIN_NAME)
         self.client = MiHomeClient(self.data_manager)
         self.control_tools = MiHomeControlTools(self)
@@ -260,16 +263,10 @@ class MiHomeControlPlugin(Star):
         return "\n".join(lines)
 
     def _scene_tool_enabled(self) -> bool:
-        scene_tool_cfg = self.config.get("scene_tool", {})
-        if isinstance(scene_tool_cfg, dict) and "enable" in scene_tool_cfg:
-            return bool(scene_tool_cfg.get("enable", False))
-        return bool(self.config.get("enable_scene_tool", False))
+        return scene_tool_settings(self.config)["enable"]
 
     def _scene_tool_admin_only(self) -> bool:
-        scene_tool_cfg = self.config.get("scene_tool", {})
-        if isinstance(scene_tool_cfg, dict) and "admin_only" in scene_tool_cfg:
-            return bool(scene_tool_cfg.get("admin_only", True))
-        return bool(self.config.get("scene_tool_admin_only", True))
+        return scene_tool_settings(self.config)["admin_only"]
 
     def _event_is_admin(self, event: AstrMessageEvent) -> bool:
         # 只信任 AstrBot 根据 admins_id 计算出的事件权限。平台侧的群主/
@@ -293,7 +290,7 @@ class MiHomeControlPlugin(Star):
         return None
 
     def _readonly_tool_enabled(self) -> bool:
-        return bool(self.config.get("enable_readonly_tool", False))
+        return self.config.get("enable_readonly_tool") is True
 
     def _get_cloud_name_by_did(
         self,
@@ -372,6 +369,8 @@ class MiHomeControlPlugin(Star):
         reason = str(error)
         if reason == "scene_home_missing":
             return "场景缓存缺少家庭 ID，请先刷新米家场景列表后重试。"
+        if reason == "scene_permission_changed":
+            return "场景执行权限已变更，未下发请求。"
         if reason == "scene_rejected":
             return "米家云端拒绝执行该场景。"
         if reason == "scene_unconfirmed":
@@ -529,7 +528,13 @@ class MiHomeControlPlugin(Star):
         """查看登录、共享设备与最近控制状态"""
         s = await self.client.get_login_status()
         last_device = s["last_control_device"] or "无"
-        last_result = "未发生" if not s["last_control_device"] else ("失败" if s["last_control_error"] else "成功")
+        last_result = "未发生"
+        if s["last_control_device"]:
+            last_result = {
+                ControlOutcome.CONFIRMED: "云端确认",
+                ControlOutcome.ACCEPTED: "网关接收，设备执行待确认",
+                "failed": "失败",
+            }.get(s["last_control_status"], "结果未知")
         yield event.plain_result(
             f"📊 状态报告：\n"
             f"- 凭证存在: {s['auth_exists']}\n"
@@ -1102,9 +1107,7 @@ class MiHomeControlPlugin(Star):
             try:
                 confirmed = await self.client.run_action(did, matched_action, alias)
                 yield event.plain_result(
-                    "✅ 动作执行成功！"
-                    if confirmed
-                    else "⚠️ 米家网关已接收动作，但无法确认设备是否执行。"
+                    self._format_control_outcome(confirmed, "动作")
                 )
             except MiHomeAuthError:
                 yield event.plain_result("❌ 鉴权失效，请重新登录。")
@@ -1112,8 +1115,8 @@ class MiHomeControlPlugin(Star):
                 err = str(e)
                 if err == "device_not_found":
                     yield event.plain_result("❌ 云端找不到设备。")
-                elif err == "cloud_no_response":
-                    yield event.plain_result("❌ 米家云端没有返回有效数据，请稍后重试。")
+                elif err in {"cloud_no_response", "operation_outcome_unknown"}:
+                    yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
                 elif err == "device_rejected":
                     yield event.plain_result(
                         f"❌ 设备拒绝执行该动作。\n💡 提示: 发送 /米家帮助 {alias} 检查动作是否支持。"
@@ -1151,9 +1154,7 @@ class MiHomeControlPlugin(Star):
                         alias,
                     )
                     yield event.plain_result(
-                        "✅ 成功！"
-                        if confirmed
-                        else "⚠️ 米家网关已接收指令，但无法确认设备是否执行。"
+                        self._format_control_outcome(confirmed, "开关")
                     )
                 except MiHomeAuthError:
                     yield event.plain_result("❌ 鉴权失效，请重新登录。")
@@ -1161,8 +1162,8 @@ class MiHomeControlPlugin(Star):
                     err = str(e)
                     if err == "device_not_found":
                         yield event.plain_result("❌ 云端找不到设备或权限受限。")
-                    elif err == "cloud_no_response":
-                        yield event.plain_result("❌ 米家云端没有返回有效数据，请稍后重试。")
+                    elif err in {"cloud_no_response", "operation_outcome_unknown"}:
+                        yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
                     elif err == "device_rejected":
                         yield event.plain_result(
                             f"❌ 设备在线但拒绝了请求。\n💡 提示: 发送 /米家帮助 {alias} 检查指令是否越界。"
@@ -1191,9 +1192,7 @@ class MiHomeControlPlugin(Star):
                 try:
                     confirmed = await self.client.run_action(did, eng_action, alias)
                     yield event.plain_result(
-                        "✅ 动作执行成功！"
-                        if confirmed
-                        else "⚠️ 米家网关已接收动作，但无法确认设备是否执行。"
+                        self._format_control_outcome(confirmed, "动作")
                     )
                 except MiHomeAuthError:
                     yield event.plain_result("❌ 鉴权失效，请重新登录。")
@@ -1201,8 +1200,8 @@ class MiHomeControlPlugin(Star):
                     err = str(e)
                     if err == "device_not_found":
                         yield event.plain_result("❌ 云端找不到设备。")
-                    elif err == "cloud_no_response":
-                        yield event.plain_result("❌ 米家云端没有返回有效数据，请稍后重试。")
+                    elif err in {"cloud_no_response", "operation_outcome_unknown"}:
+                        yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
                     elif err == "device_rejected":
                         yield event.plain_result(
                             f"❌ 设备拒绝执行该动作。\n💡 提示: 发送 /米家帮助 {alias} 检查动作是否支持。"
@@ -1255,9 +1254,7 @@ class MiHomeControlPlugin(Star):
         try:
             confirmed = await self.client.set_property(did, prop, val, alias)
             yield event.plain_result(
-                "✅ 属性下发成功！"
-                if confirmed
-                else "⚠️ 米家网关已接收属性指令，但无法确认设备是否执行。"
+                self._format_control_outcome(confirmed, "属性")
             )
         except MiHomeAuthError:
             yield event.plain_result("❌ 鉴权失效，请重新登录。")
@@ -1265,8 +1262,8 @@ class MiHomeControlPlugin(Star):
             err = str(e)
             if err == "device_not_found":
                 yield event.plain_result("❌ 云端找不到设备。")
-            elif err == "cloud_no_response":
-                yield event.plain_result("❌ 米家云端没有返回有效数据，请稍后重试。")
+            elif err in {"cloud_no_response", "operation_outcome_unknown"}:
+                yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
             elif err == "device_rejected":
                 yield event.plain_result(
                     f"❌ 设备拒绝请求 (可能值越界或为只读属性)。\n💡 提示: 发送 /米家帮助 {alias} 检查正确用法。"
@@ -1281,19 +1278,35 @@ class MiHomeControlPlugin(Star):
         except Exception:
             yield event.plain_result("❌ 内部错误。")
 
+    @staticmethod
+    def _format_control_outcome(outcome: ControlOutcome, operation: str) -> str:
+        if outcome:
+            return f"✅ 云端确认{operation}指令下发成功。"
+        if outcome is ControlOutcome.ACCEPTED:
+            return f"⚠️ 网关已接收{operation}请求，设备执行待确认。"
+        return f"⚠️ {operation}结果未知，请先核对设备状态。"
+
     async def _broadcast_by_alias(self, alias: str, message: str) -> str:
+        if not isinstance(alias, str) or not alias or alias != alias.strip() or len(alias) > 128:
+            return "请提供已保存的精确设备别名。"
         did = self._parse_device_map().get(alias)
-        if not did or not speaker_allowed(self.config, did, self._get_model_by_did(did)):
+        account = self.client.account_fingerprint()
+
+        def authorized() -> bool:
+            return bool(did) and (
+                self._parse_device_map().get(alias) == did
+                and account == self.client.account_fingerprint()
+                and speaker_allowed(self.config, did, self._get_model_by_did(did), account)
+            )
+
+        if not authorized():
             return "该音箱尚未获得独立播报授权，请在米家管理的设备状态页授权。"
         try:
             message = validate_broadcast(message)
             confirmed = await self.client.broadcast_text(
-                did, message, alias, authorization_guard=lambda: (
-                    self._parse_device_map().get(alias) == did
-                    and speaker_allowed(self.config, did, self._get_model_by_did(did))
-                ),
+                did, message, alias, authorization_guard=authorized,
             )
-            return "云端确认播报请求。" if confirmed is True else "云端已接收，但未确认播报结果。"
+            return self._format_control_outcome(confirmed, "播报")
         except ValueError:
             return "播报内容须为 1–500 字的单行纯文本。"
         except MiHomeAuthError:
@@ -1304,6 +1317,8 @@ class MiHomeControlPlugin(Star):
             if str(exc) in {"speaker_schema_mismatch", "speaker_unsupported_model"}:
                 return "音箱型号或实时规格未通过校验，未播报。"
             return "米家云端未确认播报，请检查设备。"
+        except MiHomeSpecError as exc:
+            return str(exc)
         except MiHomeClientError:
             return "播报请求失败或结果未知，请检查设备，不要自动重复发送。"
 
@@ -1504,8 +1519,9 @@ class MiHomeControlPlugin(Star):
                 scene_id=final_scene_id,
                 home_id=final_home_id,
                 scene_name=final_scene_name,
+                authorization_guard=lambda: self._check_scene_tool_access(event) is None,
             )
-            return f"已成功执行米家场景：{final_scene_name}"
+            return f"云端确认米家场景请求：{final_scene_name}"
         except MiHomeAuthError:
             return "米家登录已失效，请先重新登录。"
         except MiHomeSceneError as e:

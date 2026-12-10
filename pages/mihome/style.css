@@ -881,3 +881,7 @@ svg { display: block; fill: currentColor; }
 .extra-form select, .speaker-input-label textarea { width: 100%; padding: 8px; border: 1px solid var(--line); border-radius: 8px; color: var(--text-primary); background: var(--surface); font: inherit; }
 .speaker-input-label { margin: 12px 0; }
 .speaker-input-label textarea { resize: vertical; }
+
+.legacy-aliases { grid-column: 1 / -1; }
+.legacy-aliases summary { cursor: pointer; }
+.legacy-alias-row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }

@@ -62,6 +62,8 @@ def load_web_api_module():
     client_module.MiHomeAuthError = MiHomeAuthError
     client_module.MiHomeClientError = MiHomeClientError
     client_module.MiHomeControlError = MiHomeControlError
+    client_module.MiHomeSpecError = type("MiHomeSpecError", (MiHomeClientError,), {})
+    client_module.ControlOutcome = __import__("enum").StrEnum("ControlOutcome", {"CONFIRMED": "cloud_confirmed"})
     sys.modules[client_module.__name__] = client_module
 
     astrbot = types.ModuleType("astrbot")
@@ -163,6 +165,11 @@ class _DataManager:
 
 
 class _Client:
+    account = "a" * 64
+
+    def account_fingerprint(self):
+        return self.account
+
     async def get_login_status(self, state=None):
         state = state or {}
         return {
@@ -310,7 +317,8 @@ class WebAPIBehaviorTests(unittest.TestCase):
             {"did_to_model": {"speaker-a": "xiaomi.wifispeaker.oh2p"}},
         )
         plugin.client.broadcast_text = AsyncMock(return_value=True)
-        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试"})
+        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试",
+                                  "confirm": True, "revision": api._speaker_revision()})
         denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
         self.assertEqual(denied["status_code"], 403)
         plugin.client.broadcast_text.assert_not_awaited()
@@ -320,16 +328,38 @@ class WebAPIBehaviorTests(unittest.TestCase):
         })
         result = asyncio.run(api.save_speaker_settings())
         self.assertTrue(result["payload"]["authorized"])
-        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试"})
+        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试",
+                                  "confirm": True, "revision": api._speaker_revision()})
         result = asyncio.run(api.broadcast_speaker())
         self.assertTrue(result["payload"]["confirmed"])
         plugin.client.broadcast_text.assert_awaited_once()
         self.assertEqual(plugin.client.broadcast_text.await_args.args, ("speaker-a", "测试", "音箱"))
         self.assertTrue(plugin.client.broadcast_text.await_args.kwargs["authorization_guard"]())
         plugin.config["device_map"] = {"音箱": "speaker-b"}
-        self.set_request_payload({"alias": "音箱", "did": "speaker-b", "text": "测试"})
+        self.set_request_payload({"alias": "音箱", "did": "speaker-b", "text": "测试",
+                                  "confirm": True, "revision": api._speaker_revision()})
         denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
         self.assertEqual(denied["status_code"], 403)
+
+    def test_speaker_confirmation_does_not_carry_over_to_a_different_account(self):
+        api, plugin = self.build_api(
+            {"device_map": {"音箱": "speaker-a"}, "speaker_tool": {
+                "enable": True, "allowed_devices": ["speaker-a"], "account": "a" * 64,
+            }},
+            {"did_to_model": {"speaker-a": "xiaomi.wifispeaker.oh2p"}},
+        )
+        plugin.client.broadcast_text = AsyncMock()
+        revision = api._speaker_revision()
+        target = {"alias": "音箱", "did": "speaker-a", "text": "测试", "revision": revision}
+        self.set_request_payload(target)
+        handler = self.web._safe_handler(api.broadcast_speaker)
+        self.assertEqual(asyncio.run(handler())["status_code"], 400)
+        plugin.client.account = "b" * 64
+        self.set_request_payload({**target, "confirm": True})
+        self.assertEqual(asyncio.run(handler())["status_code"], 409)
+        self.set_request_payload({**target, "confirm": True, "revision": api._speaker_revision()})
+        self.assertEqual(asyncio.run(handler())["status_code"], 403)
+        plugin.client.broadcast_text.assert_not_awaited()
 
     def test_statistics_range_and_target_validation(self):
         api, plugin = self.build_api({"device_map": {"灯": "device-a"}})
