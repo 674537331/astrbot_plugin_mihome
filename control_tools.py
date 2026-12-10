@@ -9,6 +9,7 @@
 import asyncio
 import json
 import math
+import re
 import time
 from typing import Any, Dict, List, Optional
 
@@ -32,6 +33,7 @@ from .device_profiles import (
     normalize_category,
     resolve_effective_category,
 )
+from ._miot_spec_v2 import denied_action_name
 from .mihome_client import (
     MiHomeAuthError,
     MiHomeClientError,
@@ -56,7 +58,7 @@ DENIED_CROSS_DEVICE_ACTIONS = frozenset(
 def is_denied_device_action(action: Any) -> bool:
     """统一拦截可把指令转发到其他设备的高风险动作。"""
 
-    return str(action or "").strip().lower() in DENIED_CROSS_DEVICE_ACTIONS
+    return denied_action_name(action)
 
 
 # 只有 @Siq5005 在 PR #13 中提供过实机数据的精确型号才开放带参动作。
@@ -208,7 +210,7 @@ class MiHomeControlTools:
             )
             if not is_denied_device_action(action)
         ]
-        if not device["allow_llm_control"]:
+        if not device["allow_llm_control"] or not device["has_static_profile"] or device["is_ir"]:
             writable_keys = []
             action_keys = []
         reverse_props = get_device_reverse_prop_map(model=model, category=category)
@@ -276,18 +278,20 @@ class MiHomeControlTools:
     @staticmethod
     def _safe_observed_capabilities(payload: Dict[str, Any]) -> Dict[str, Any]:
         if payload.get("__error__"):
-            return {"error": str(payload["__error__"])}
+            return {"error": "动态能力读取失败"}
 
         def safe_keys(field: str) -> List[str]:
             result = []
             for raw in payload.get(field, []):
                 key = str(raw or "").strip()
                 lowered = key.lower()
-                if not key or any(part in lowered for part in _SENSITIVE_CAPABILITY_PARTS):
+                if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}", key)
+                        or any(part in lowered for part in _SENSITIVE_CAPABILITY_PARTS)
+                        or denied_action_name(key)):
                     continue
                 if key not in result:
                     result.append(key)
-                if len(result) >= 100:
+                if len(result) >= 32:
                     break
             return result
 

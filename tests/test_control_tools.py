@@ -428,13 +428,13 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         client.data_manager = MagicMock()
         client.api = types.SimpleNamespace(run_action=MagicMock(return_value={"code": 0}))
         device = types.SimpleNamespace(model="xiaomi.wifispeaker.oh2p", _miot_spec_metadata={
-            "properties": [{"short_name": "text-content", "type": "string",
-                            "method": {"siid": 5, "piid": 1}}],
-            "actions": [{"short_name": "play-text", "in": [1], "method": {"siid": 5, "aiid": 3}}],
+            "properties": [{"short_name": "text-content", "type": "string", "service": "intelligent-speaker",
+                            "method": {"siid": 7, "piid": 1}}],
+            "actions": [{"short_name": "play-text", "service": "intelligent-speaker", "in": [1], "method": {"siid": 7, "aiid": 3}}],
         })
         client._prepare_device_sync = MagicMock(return_value=device)
         self.assertTrue(await client.broadcast_text("did", "关窗提醒"))
-        client.api.run_action.assert_called_once_with({"did": "did", "siid": 5, "aiid": 3, "in": ["关窗提醒"]})
+        client.api.run_action.assert_called_once_with({"did": "did", "siid": 7, "aiid": 3, "in": ["关窗提醒"]})
         with self.assertRaisesRegex(client_module.MiHomeControlError, "speaker_rate_limited"):
             await client.broadcast_text("did", "第二次")
         self.assertEqual(client.api.run_action.call_count, 1)
@@ -2397,3 +2397,24 @@ class AstrBotToolSchemaTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class V830SafetyRegressionTests(unittest.TestCase):
+    def test_cross_device_action_aliases_are_denied(self):
+        for name in ("execute-text-directive", "intelligent-speaker-execute-text-directive",
+                     "execute_text_directive_7_4", "tv-switchon-7"):
+            with self.subTest(name=name):
+                self.assertTrue(client_module.denied_action_name(name))
+        device = types.SimpleNamespace(action_list={"innocent": types.SimpleNamespace(method={"siid": 7, "aiid": 4})},
+            _miot_spec_metadata={"actions": [{"short_name": "execute-text-directive", "method": {"siid": 7, "aiid": 4}}]})
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "cross_device_action_denied"):
+            client_module.MiHomeClient._build_action_method(device, "did", "innocent")
+
+    def test_oh2p_duplicate_mute_is_resolved_by_identity(self):
+        rows = [
+            {"name": "mute-4", "short_name": "mute", "service": "microphone", "type": "bool", "method": {"siid": 4, "piid": 1}},
+            {"name": "mute-2", "short_name": "mute", "service": "speaker", "type": "bool", "method": {"siid": 2, "piid": 2}},
+        ]
+        self.assertEqual(client_module.verified_legacy_properties("xiaomi.wifispeaker.oh2p", rows),
+                         {"mute": "mute-2", "microphone-mute": "mute-4"})
+        self.assertEqual(client_module.verified_legacy_properties("other", rows), {})

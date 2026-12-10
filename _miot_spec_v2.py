@@ -188,3 +188,26 @@ def service_qualified_aliases(rows: list[dict]) -> dict[str, str]:
         if (key := f"{row['service']}-{row['short_name']}") not in canonical
         and qualified[key] == 1
     }
+
+
+def denied_action_name(action: Any) -> bool:
+    """Deny cross-device actions, including v2 qualified and disambiguated aliases."""
+    name = str(action or "").strip().lower().replace("_", "-")
+    return re.search(r"(?:^|-)(?:execute-text-directive|tv-switchon)(?:-\d+){0,2}$", name) is not None
+
+
+def verified_legacy_properties(model: str, rows: list[dict]) -> dict[str, str]:
+    """Known OH2P identities from the public model specification, never first-match."""
+    if model != "xiaomi.wifispeaker.oh2p":
+        return {}
+    result = {}
+    for alias, service, siid, piid in (
+        ("mute", "speaker", 2, 2),
+        ("microphone-mute", "microphone", 4, 1),
+    ):
+        matches = [row for row in rows if row.get("short_name") == "mute"
+                   and row.get("service") == service and row.get("type") == "bool"
+                   and row.get("method") == {"siid": siid, "piid": piid}]
+        if len(matches) == 1:
+            result[alias] = matches[0]["name"]
+    return result

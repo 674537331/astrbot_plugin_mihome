@@ -1636,7 +1636,7 @@ class MiHomeWebAPI:
             if authorized and self._speaker_model(did) != SPEAKER_MODEL:
                 raise WebAPIError("当前型号尚未适配独立文本播报。", 422)
             settings = speaker_settings(self._config)
-            allowed = [item for item in settings["allowed_devices"] if item != did]
+            allowed = [item for item in settings["allowed_devices"] if item != did] if settings["enable"] else []
             if authorized:
                 if len(allowed) >= MAX_BROADCAST_DEVICES:
                     raise WebAPIError("播报白名单已满。")

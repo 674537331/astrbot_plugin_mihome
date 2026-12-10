@@ -76,6 +76,7 @@ from .statistics_policy import (  # noqa: E402
 )
 from ._miot_spec_v2 import (  # noqa: E402
     SpecError, cache_filename as miot_cache_filename, service_qualified_aliases, validate_urn,
+    denied_action_name, verified_legacy_properties,
 )
 
 LOGIN_IDLE = "idle"
@@ -561,8 +562,14 @@ class MiHomeClient:
         if not isinstance(action_list, dict) or action not in action_list:
             raise MiHomeControlError(f"action_not_found:{action}")
         method = dict(getattr(action_list[action], "method", {}) or {})
-        if not method:
+        if set(method) != {"siid", "aiid"} or any(type(v) is not int or v <= 0 for v in method.values()):
             raise MiHomeControlError(f"action_schema_missing:{action}")
+        rows = getattr(device, "_miot_spec_metadata", {}).get("actions", [])
+        if denied_action_name(action) or any(
+            row.get("method") == method and denied_action_name(row.get("short_name"))
+            for row in rows
+        ):
+            raise MiHomeControlError("cross_device_action_denied")
         method["did"] = did
         return method
 
@@ -694,7 +701,7 @@ class MiHomeClient:
                 raise ValueError("属性值不在设备规格枚举中")
 
         method = dict(getattr(prop_info, "method", {}) or {})
-        if not method:
+        if set(method) != {"siid", "piid"} or any(type(v) is not int or v <= 0 for v in method.values()):
             raise ValueError("设备规格缺少属性调用方法")
         method["did"] = did
         method["value"] = value
@@ -1036,6 +1043,17 @@ class MiHomeClient:
                         lookup.setdefault(alias, lookup[canonical])
                         if field == "properties":
                             lookup.setdefault(alias.replace("-", "_"), lookup[canonical])
+
+            if model == SPEAKER_MODEL:
+                aliases = verified_legacy_properties(model, spec["properties"])
+                for alias in ("mute", "microphone-mute"):
+                    canonical = aliases.get(alias)
+                    target = device.prop_list.get(canonical) if canonical else None
+                    for key in {alias, alias.replace("-", "_")}:
+                        if target is None:
+                            device.prop_list.pop(key, None)
+                        else:
+                            device.prop_list[key] = target
 
         if skipped_properties or skipped_actions:
             logger.warning(
@@ -1867,9 +1885,9 @@ class MiHomeClient:
         points = record["points"]
         points[:] = [row for row in points if now - 30 * 86400 <= row["timestamp"] <= now]
         # Coalesce repeated reads within one minute; do not synthesize data.
-        if points and now - points[-1]["timestamp"] < 60:
-            previous = points.pop()
-            metrics = {**previous["values"], **metrics}
+        if (points and now - points[-1]["timestamp"] < 60
+                and points[-1]["values"].keys() == metrics.keys()):
+            points.pop()
         points.append({"timestamp": now, "values": metrics})
         del points[:-MAX_HISTORY_POINTS]
         history.move_to_end(did)
@@ -2287,12 +2305,14 @@ class MiHomeClient:
             raise MiHomeControlError("speaker_schema_mismatch")
         action = actions[0]
         method = action.get("method", {})
-        if action.get("in") != [1]:
+        if (action.get("in") != [1] or action.get("service") != "intelligent-speaker"
+                or method != {"siid": 7, "aiid": 3}):
             raise MiHomeControlError("speaker_schema_mismatch")
         properties = [
             prop for prop in spec.get("properties", [])
             if prop.get("method") == {"siid": method.get("siid"), "piid": 1}
             and prop.get("type") == "string" and prop.get("short_name") == "text-content"
+            and prop.get("service") == "intelligent-speaker"
         ]
         if len(properties) != 1:
             raise MiHomeControlError("speaker_schema_mismatch")
