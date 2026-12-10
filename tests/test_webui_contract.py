@@ -238,6 +238,9 @@ class WebAPIBehaviorTests(unittest.TestCase):
                 ("devices/spec", "GET"),
                 ("devices/spec/refresh", "POST"),
                 ("devices/snapshot", "GET"),
+                ("devices/speaker/settings", "GET"),
+                ("devices/speaker/settings", "POST"),
+                ("devices/speaker/broadcast", "POST"),
                 ("devices/camera/stream", "POST"),
                 ("scenes", "GET"),
                 ("scenes/sync", "POST"),
@@ -299,6 +302,31 @@ class WebAPIBehaviorTests(unittest.TestCase):
         plugin.client.get_device_capabilities.assert_awaited_once_with(
             "device-a", include_metadata=True, refresh=False,
         )
+
+    def test_speaker_requires_independent_opt_in_and_bound_did(self):
+        api, plugin = self.build_api(
+            {"device_map": {"音箱": "speaker-a"}},
+            {"did_to_model": {"speaker-a": "xiaomi.wifispeaker.oh2p"}},
+        )
+        plugin.client.broadcast_text = AsyncMock(return_value=True)
+        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试"})
+        denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
+        self.assertEqual(denied["status_code"], 403)
+        plugin.client.broadcast_text.assert_not_awaited()
+        self.set_request_payload({
+            "alias": "音箱", "did": "speaker-a", "authorized": True,
+            "confirm": True, "revision": api._speaker_revision(),
+        })
+        result = asyncio.run(api.save_speaker_settings())
+        self.assertTrue(result["payload"]["authorized"])
+        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试"})
+        result = asyncio.run(api.broadcast_speaker())
+        self.assertTrue(result["payload"]["confirmed"])
+        plugin.client.broadcast_text.assert_awaited_once_with("speaker-a", "测试", "音箱")
+        plugin.config["device_map"] = {"音箱": "speaker-b"}
+        self.set_request_payload({"alias": "音箱", "did": "speaker-b", "text": "测试"})
+        denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
+        self.assertEqual(denied["status_code"], 403)
 
     def test_diagnostics_can_exclude_cached_errors(self):
         api, _ = self.build_api()

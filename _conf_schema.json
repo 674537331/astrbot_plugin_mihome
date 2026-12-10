@@ -85,5 +85,25 @@
     "type": "bool",
     "default": false,
     "hint": "开启后，大模型可调用米家设备只读查询工具。该工具限定于从 device_map 的已配置别名中检索设备并实时读取状态。"
+  },
+  "speaker_tool": {
+    "description": "独立小爱文本播报授权（由米家管理维护）",
+    "type": "object",
+    "invisible": true,
+    "items": {
+      "enable": {
+        "description": "是否允许独立播报",
+        "type": "bool",
+        "default": false
+      },
+      "allowed_devices": {
+        "description": "已明确授权的音箱 DID 白名单",
+        "type": "list",
+        "default": [],
+        "items": {
+          "type": "string"
+        }
+      }
+    }
   }
 }

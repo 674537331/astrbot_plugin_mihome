@@ -421,6 +421,29 @@ class ActionTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("成功", result)
         self.assertNotIn(secret_text, result)
 
+    async def test_independent_broadcast_is_plain_text_and_rate_limited(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client._login_status = client_module.LOGIN_IDLE
+        client._api_lock = asyncio.Lock()
+        client.data_manager = MagicMock()
+        client.api = types.SimpleNamespace(run_action=MagicMock(return_value={"code": 0}))
+        device = types.SimpleNamespace(model="xiaomi.wifispeaker.oh2p", _miot_spec_metadata={
+            "properties": [{"short_name": "text-content", "type": "string",
+                            "method": {"siid": 5, "piid": 1}}],
+            "actions": [{"short_name": "play-text", "in": [1], "method": {"siid": 5, "aiid": 3}}],
+        })
+        client._prepare_device_sync = MagicMock(return_value=device)
+        self.assertTrue(await client.broadcast_text("did", "关窗提醒"))
+        client.api.run_action.assert_called_once_with({"did": "did", "siid": 5, "aiid": 3, "in": ["关窗提醒"]})
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "speaker_rate_limited"):
+            await client.broadcast_text("did", "第二次")
+        self.assertEqual(client.api.run_action.call_count, 1)
+        with self.assertRaises(ValueError):
+            await client.broadcast_text("did", "x" * 501)
+        device.model = "unknown.speaker"
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "speaker_unsupported_model"):
+            await client.broadcast_text("other-did", "不应发送")
+
     async def test_cross_device_speaker_actions_are_never_exposed(self):
         plugin = _Plugin(
             model="xiaomi.wifispeaker.oh2p",

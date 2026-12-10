@@ -10,6 +10,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api import logger, AstrBotConfig
 
 from .data_manager import MiHomeDataManager
+from .speaker_policy import speaker_allowed, validate_broadcast
 from .control_tools import MiHomeControlTools, is_denied_device_action
 from .web_api import MiHomeWebAPI, WebAPIError
 from .mihome_client import (
@@ -88,6 +89,7 @@ MIHOME_HELP_SECTIONS = (
             ("/米家控制 [设备别名] [开/关]", "控制设备电源"),
             ("/米家控制 [设备别名] [属性] [值]", "设置设备属性"),
             ("/米家控制 [设备别名] [动作名]", "执行设备动作"),
+            ("/米家播报 [设备别名] [文本]", "仅管理员使用已授权音箱朗读文本"),
         ),
     ),
 )
@@ -1278,6 +1280,55 @@ class MiHomeControlPlugin(Star):
             yield event.plain_result("❌ API 或网络异常，请稍后重试。")
         except Exception:
             yield event.plain_result("❌ 内部错误。")
+
+    async def _broadcast_by_alias(self, alias: str, message: str) -> str:
+        did = self._parse_device_map().get(alias)
+        if not did or not speaker_allowed(self.config, did, self._get_model_by_did(did)):
+            return "该音箱尚未获得独立播报授权，请在米家管理的设备状态页授权。"
+        try:
+            message = validate_broadcast(message)
+            confirmed = await self.client.broadcast_text(did, message, alias)
+            return "云端确认播报请求。" if confirmed is True else "云端已接收，但未确认播报结果。"
+        except ValueError:
+            return "播报内容须为 1–500 字的单行纯文本。"
+        except MiHomeAuthError:
+            return "米家登录失效，请重新授权。"
+        except MiHomeControlError as exc:
+            if str(exc) == "speaker_rate_limited":
+                return "播报过于频繁，同一音箱至少间隔 10 秒。"
+            if str(exc) in {"speaker_schema_mismatch", "speaker_unsupported_model"}:
+                return "音箱型号或实时规格未通过校验，未播报。"
+            return "米家云端未确认播报，请检查设备。"
+        except MiHomeClientError:
+            return "播报请求失败或结果未知，请检查设备，不要自动重复发送。"
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("米家播报")
+    async def mihome_broadcast(self, event: AstrMessageEvent):
+        """管理员让已单独授权的小爱音箱朗读纯文本。"""
+        if not self._event_is_admin(event):
+            yield event.plain_result("仅 AstrBot 管理员可播报。")
+            return
+        try:
+            parts = shlex.split(re.sub(r"^/?米家播报\s*", "", event.message_str.strip()))
+        except ValueError:
+            parts = []
+        alias, remaining = self._match_device_alias(parts, self._parse_device_map())
+        if not alias or not remaining:
+            yield event.plain_result("格式：/米家播报 [设备别名] [文本]")
+            return
+        yield event.plain_result(await self._broadcast_by_alias(alias, " ".join(remaining)))
+
+    @filter.llm_tool(name="broadcast_mihome_text")
+    async def broadcast_mihome_text_tool(self, event: AstrMessageEvent, device_alias: str, text: str) -> str:
+        """仅管理员可令独立授权的小爱音箱朗读纯文本，不执行语音控制指令。
+        Args:
+            device_alias(string): 已保存并授权的精确设备别名
+            text(string): 需朗读的单行纯文本，最多500字
+        """
+        if not self._event_is_admin(event):
+            return "仅 AstrBot 管理员可使用独立播报 Tool。"
+        return await self._broadcast_by_alias(device_alias, text)
 
     @filter.llm_tool(name="list_configured_mihome_aliases")
     async def list_configured_mihome_aliases_tool(self, event: AstrMessageEvent) -> str:

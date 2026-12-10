@@ -69,6 +69,7 @@ except ImportError:
 
 from .data_manager import MiHomeDataManager  # noqa: E402
 from .device_profiles import CAMERA_HLS_MODEL, get_model_profile  # noqa: E402
+from .speaker_policy import SPEAKER_MODEL, BROADCAST_COOLDOWN, validate_broadcast  # noqa: E402
 from ._miot_spec_v2 import (  # noqa: E402
     SpecError, cache_filename as miot_cache_filename, service_qualified_aliases, validate_urn,
 )
@@ -167,6 +168,7 @@ class MiHomeClient:
     def _initialize_api(self) -> None:
         self._clear_prepared_device_cache()
         self._status_snapshots = OrderedDict()
+        self._broadcast_cooldowns = {}
         self.api = None
         if not self.data_manager.auth_storage_is_secure():
             raise MiHomeClientError(
@@ -2168,6 +2170,12 @@ class MiHomeClient:
                 )
                 self._check_expected_device(device, expected_model)
                 method = self._build_action_method(device, did, action)
+                if action == "play-text":
+                    verified = self._verified_broadcast_method(device, did)
+                    if method != verified or len(in_params) != 1 or in_params[0].get("piid") != 1:
+                        raise MiHomeControlError("speaker_schema_mismatch")
+                    validate_broadcast(in_params[0].get("value"))
+                    self._reserve_broadcast(did)
                 method["in"] = in_params
                 response = await self._run_sync_call(
                     self.api.run_action,
@@ -2183,6 +2191,62 @@ class MiHomeClient:
             return confirmed
         except Exception as e:
             self._handle_control_exception(e, device_name or did)
+
+    @staticmethod
+    def _verified_broadcast_method(device: Any, did: str) -> dict:
+        if getattr(device, "model", None) != SPEAKER_MODEL:
+            raise MiHomeControlError("speaker_unsupported_model")
+        spec = getattr(device, "_miot_spec_metadata", {})
+        actions = [row for row in spec.get("actions", []) if row.get("short_name") == "play-text"]
+        if len(actions) != 1:
+            raise MiHomeControlError("speaker_schema_mismatch")
+        action = actions[0]
+        method = action.get("method", {})
+        if action.get("in") != [1]:
+            raise MiHomeControlError("speaker_schema_mismatch")
+        properties = [
+            prop for prop in spec.get("properties", [])
+            if prop.get("method") == {"siid": method.get("siid"), "piid": 1}
+            and prop.get("type") == "string" and prop.get("short_name") == "text-content"
+        ]
+        if len(properties) != 1:
+            raise MiHomeControlError("speaker_schema_mismatch")
+        return {"did": did, "siid": method["siid"], "aiid": method["aiid"]}
+
+    def _reserve_broadcast(self, did: str) -> None:
+        now = time.monotonic()
+        cooldowns = getattr(self, "_broadcast_cooldowns", None)
+        if cooldowns is None:
+            cooldowns = self._broadcast_cooldowns = {}
+        for key, stamp in list(cooldowns.items()):
+            if now - stamp >= BROADCAST_COOLDOWN:
+                cooldowns.pop(key, None)
+        if did in cooldowns or len(cooldowns) >= 128:
+            raise MiHomeControlError("speaker_rate_limited")
+        cooldowns[did] = now
+
+    async def broadcast_text(self, did: str, text: str, device_name: str = "") -> bool:
+        """Only the verified play-text action, never execute-text-directive."""
+        text = validate_broadcast(text)
+        self._check_idle()
+        self._check_api()
+        try:
+            async with self._api_operation():
+                device = await self._run_sync_call(
+                    self._prepare_device_sync, did, warn_after=15.0, operation="准备文本播报",
+                )
+                method = self._verified_broadcast_method(device, did)
+                self._reserve_broadcast(did)
+                # Upstream v5 speaker_play uses a plain single string in MIoT in.
+                method["in"] = [text]
+                response = await self._run_sync_call(
+                    self.api.run_action, method, warn_after=15.0, operation="文本播报",
+                )
+                confirmed = self._validate_action_response(response)
+            self.data_manager.update_state(last_control_error="", last_control_device=device_name or did)
+            return confirmed
+        except Exception as exc:
+            self._handle_control_exception(exc, device_name or did)
 
     async def set_camera_hls_stream(
         self,

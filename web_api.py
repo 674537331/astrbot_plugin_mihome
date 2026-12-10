@@ -50,6 +50,7 @@ from .device_profiles import (
 )
 from .mihome_client import MiHomeAuthError, MiHomeClientError, MiHomeControlError
 from ._miot_spec_v2 import SpecError, device_type
+from .speaker_policy import SPEAKER_MODEL, MAX_BROADCAST_DEVICES, speaker_settings, speaker_allowed, validate_broadcast
 
 # Display-only suggestions, never a permission grant.
 MIOT_CATEGORY_SUGGESTIONS = {
@@ -466,6 +467,9 @@ class MiHomeWebAPI:
         register("GET", "/devices/spec", self.get_device_spec, "米家 WebUI：公开设备规格")
         register("POST", "/devices/spec/refresh", self.refresh_device_spec, "米家 WebUI：刷新设备规格")
         register("GET", "/devices/snapshot", self.get_device_snapshot, "米家 WebUI：最后状态快照")
+        register("GET", "/devices/speaker/settings", self.get_speaker_settings, "米家 WebUI：独立播报授权")
+        register("POST", "/devices/speaker/settings", self.save_speaker_settings, "米家 WebUI：保存独立播报授权")
+        register("POST", "/devices/speaker/broadcast", self.broadcast_speaker, "米家 WebUI：文本播报")
         register(
             "POST",
             "/devices/camera/stream",
@@ -1574,6 +1578,80 @@ class MiHomeWebAPI:
             if snapshot is None:
                 raise WebAPIError("本次运行没有该设备的有效历史快照。", 404)
         return _sensitive_json_response({"ok": True, "alias": alias, **snapshot})
+
+    def _speaker_revision(self) -> str:
+        return self._config_revision(("device_map", "speaker_tool"))
+
+    def _speaker_model(self, did: str) -> str:
+        models = self._data_manager.load_state().get("did_to_model", {})
+        return models.get(did, "") if isinstance(models, dict) else ""
+
+    async def get_speaker_settings(self):
+        self._ensure_operation_available()
+        async with self._operation_lock:
+            alias, did = self._resolve_saved_target(request.query)
+            model = self._speaker_model(did)
+            return json_response({
+                "ok": True, "supported": model == SPEAKER_MODEL,
+                "authorized": speaker_allowed(self._config, did, model),
+                "revision": self._speaker_revision(),
+            })
+
+    async def save_speaker_settings(self):
+        data = await self._read_json_body()
+        revision = self._expected_revision(data)
+        authorized = data.get("authorized")
+        if type(authorized) is not bool or data.get("confirm") is not True:
+            raise WebAPIError("请明确确认播报授权变更。")
+        self._ensure_operation_available()
+        async with self._operation_lock:
+            self._ensure_revision(revision, ("device_map", "speaker_tool"))
+            alias, did = self._resolve_saved_target(data)
+            if authorized and self._speaker_model(did) != SPEAKER_MODEL:
+                raise WebAPIError("当前型号尚未适配独立文本播报。", 422)
+            settings = speaker_settings(self._config)
+            allowed = [item for item in settings["allowed_devices"] if item != did]
+            if authorized:
+                if len(allowed) >= MAX_BROADCAST_DEVICES:
+                    raise WebAPIError("播报白名单已满。")
+                allowed.append(did)
+            had = "speaker_tool" in self._config
+            old = deepcopy(self._config.get("speaker_tool"))
+            self._config["speaker_tool"] = {"enable": bool(allowed), "allowed_devices": allowed}
+            try:
+                await self._persist_config()
+            except Exception:
+                if had:
+                    self._config["speaker_tool"] = old
+                else:
+                    self._config.pop("speaker_tool", None)
+                raise
+            return json_response({
+                "ok": True, "supported": self._speaker_model(did) == SPEAKER_MODEL,
+                "authorized": authorized, "revision": self._speaker_revision(),
+            })
+
+    async def broadcast_speaker(self):
+        data = await self._read_json_body()
+        try:
+            message = validate_broadcast(data.get("text"))
+        except ValueError as exc:
+            raise WebAPIError(str(exc)) from exc
+        self._ensure_operation_available()
+        async with self._operation_lock:
+            alias, did = self._resolve_saved_target(data)
+            if not speaker_allowed(self._config, did, self._speaker_model(did)):
+                raise WebAPIError("该音箱未获得独立播报授权。", 403)
+            try:
+                confirmed = await self._client.broadcast_text(did, message, alias)
+            except MiHomeControlError as exc:
+                reason = str(exc)
+                if reason == "speaker_rate_limited":
+                    raise WebAPIError("同一音箱至少间隔 10 秒。", 429) from exc
+                if reason in {"speaker_schema_mismatch", "speaker_unsupported_model"}:
+                    raise WebAPIError("当前型号或规格未通过播报校验，未下发。", 422) from exc
+                raise WebAPIError("播报结果未知，请检查设备，不要自动重发。", 502) from exc
+        return _sensitive_json_response({"ok": True, "confirmed": confirmed is True})
 
     async def set_camera_stream(self):
         data = await self._read_json_body()
