@@ -1,4 +1,4 @@
-name: AstrBot 4.30.2 compatibility
+name: AstrBot compatibility
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        astrbot: ["4.29.4", "4.30.2"]
+        astrbot: ["4.24.2", "4.29.4", "4.30.2"]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -41,6 +41,7 @@ jobs:
           from astrbot.api.star import Context, Star
 
           assert importlib.metadata.version("AstrBot") == os.environ["EXPECTED_ASTRBOT"]
+          assert importlib.metadata.version("mijiaAPI") == "5.0.0"
           assert callable(filter.command)
           assert callable(filter.llm_tool)
           assert callable(Context.register_web_api)
@@ -55,5 +56,7 @@ jobs:
           )
           assert AstrMessageEvent is not None
           PY
+      - name: Check management page JavaScript syntax
+        run: node --check pages/mihome/app.js
       - name: Run offline plugin regression suite
         run: python -m pytest -q

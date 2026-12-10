@@ -56,6 +56,7 @@ from .statistics_policy import LOCAL_DAYS, CLOUD_DAYS
 # Display-only suggestions, never a permission grant.
 MIOT_CATEGORY_SUGGESTIONS = {
     "air-conditioner": CATEGORY_AC,
+    "air-condition-outlet": CATEGORY_AC,
     "air-purifier": CATEGORY_PURIFIER,
     "fan": CATEGORY_FAN,
     "rice-cooker": CATEGORY_COOKER,
@@ -63,6 +64,7 @@ MIOT_CATEGORY_SUGGESTIONS = {
     "temperature-humidity-sensor": CATEGORY_TH_SENSOR,
     "body-fat-scale": CATEGORY_BODY_SCALE,
     "vacuum": CATEGORY_VACUUM,
+    "vacuum-cleaner": CATEGORY_VACUUM,
     "water-heater": CATEGORY_WATER_HEATER,
     "router": CATEGORY_ROUTER,
     "speaker": CATEGORY_SPEAKER,

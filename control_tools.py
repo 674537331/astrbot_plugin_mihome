@@ -302,13 +302,16 @@ class MiHomeControlTools:
             "notice": "云端发现结果只用于诊断，可控制白名单须由管理员显式配置。",
         }
 
-    async def list_devices(self, event: Any) -> str:
+    async def list_devices(self, event: Any, offset: int = 0, limit: int = 50, query: str = "") -> str:
         denied = self.check_access(event)
         if denied:
             return denied
 
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50 or not isinstance(query, str) or len(query) > 100:
+            return "分页参数无效：offset >= 0，limit 为 1–50，query 最长 100 字。"
+        aliases = [alias for alias in self.settings()["allowed_devices"] if query.casefold() in alias.casefold()]
         rows = []
-        for alias in self.settings()["allowed_devices"]:
+        for alias in aliases[offset:offset + limit]:
             device, error = self._resolve_allowed_device(alias)
             if error or not device:
                 rows.append({"alias": alias, "available": False, "reason": error})
@@ -336,6 +339,8 @@ class MiHomeControlTools:
         return json.dumps(
             {
                 "devices": rows,
+                "total": len(aliases),
+                "next_offset": offset + limit if offset + limit < len(aliases) else None,
                 "notice": "仅列出管理员配置的控制白名单；结果不包含 DID。",
             },
             ensure_ascii=False,

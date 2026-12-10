@@ -1317,6 +1317,21 @@ async function reviewAndSaveMappings() {
   }
 }
 
+function suggestCategories() {
+  if (state.mappingSaving || state.toolSaving || state.deviceLoading || state.toolLoading) return;
+  const visible = new Set($("#device-list [data-did]").map((node) => node.dataset.did));
+  let count = 0;
+  for (const device of state.devices) {
+    if (visible.has(device.did) && !device.missingFromCloud && device.alias.trim()
+        && device.category === "无类别" && device.suggestedCategory !== "无类别") {
+      device.category = device.suggestedCategory;
+      count++;
+    }
+  }
+  renderDevices();
+  showToast("已填充 " + count + " 个类别建议，检查后保存；不会自动开放控制权限。");
+}
+
 function suggestMappings() {
   if (state.mappingSaving || state.toolSaving || state.deviceLoading || state.toolLoading) return;
   const visibleDids = new Set($("#device-list [data-did]").map((node) => node.dataset.did));
@@ -2300,6 +2315,7 @@ function bindEvents() {
   $("#save-device-mappings").addEventListener("click", reviewAndSaveMappings);
   $("#reset-mappings").addEventListener("click", resetMappings);
   $("#suggest-mappings").addEventListener("click", suggestMappings);
+  $("#suggest-categories").addEventListener("click", suggestCategories);
   $("#save-tools").addEventListener("click", saveTools);
   $("#run-diagnostics").addEventListener("click", runDiagnostics);
   $("#device-search").addEventListener("input", renderDevices);

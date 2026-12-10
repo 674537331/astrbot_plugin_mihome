@@ -123,7 +123,7 @@ CAMERA_HLS_COMMANDS = {
 CAMERA_HLS_MANAGEMENT_HINT = "请在米家管理 → 设备管理 → 状态中获取 HLS 地址或停止取流。"
 
 
-@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.2.1")
+@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.3.0")
 class MiHomeControlPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -1517,7 +1517,7 @@ class MiHomeControlPlugin(Star):
             return "场景执行时发生内部错误。"
 
     @filter.llm_tool(name="list_mihome_devices")
-    async def list_mihome_devices_tool(self, event: AstrMessageEvent) -> str:
+    async def list_mihome_devices_tool(self, event: AstrMessageEvent, offset: int = 0, limit: int = 50, query: str = "") -> str:
         """
         列出管理员已加入米家设备控制白名单的设备及静态能力概览。
 
@@ -1525,8 +1525,12 @@ class MiHomeControlPlugin(Star):
         1. 本工具只列出 control_tool.allowed_devices 中的别名，不返回 DID。
         2. 本工具只返回静态画像概览；云端观测请使用 inspect_mihome_device。
         3. direct_control_supported=false 的设备只能检查，不能直接控制。
+        Args:
+            offset(integer): 分页起点，默认 0
+            limit(integer): 每页数量，1–50，默认 50
+            query(string): 可选别名关键词
         """
-        return await self.control_tools.list_devices(event)
+        return await self.control_tools.list_devices(event, offset=offset, limit=limit, query=query)
 
     @filter.llm_tool(name="inspect_mihome_device")
     async def inspect_mihome_device_tool(
