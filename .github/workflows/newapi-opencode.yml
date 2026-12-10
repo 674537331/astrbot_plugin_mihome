@@ -1,6 +1,9 @@
 name: AI Review - OpenCode Deep Audit
 
 on:
+  pull_request_target:
+    branches: [main]
+    types: [opened, reopened, synchronize, ready_for_review]
   workflow_dispatch:
     inputs:
       pr_number:
@@ -11,12 +14,17 @@ on:
 permissions: {}
 
 concurrency:
-  group: opencode-audit-${{ inputs.pr_number }}
+  group: opencode-audit-${{ github.event.pull_request.number || inputs.pr_number }}
   cancel-in-progress: true
 
 jobs:
   audit:
-    if: github.ref == 'refs/heads/main'
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'pull_request_target' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        !github.event.pull_request.draft))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -24,12 +32,14 @@ jobs:
       pull-requests: read
     outputs:
       head_sha: ${{ steps.snapshot.outputs.head_sha }}
+      base_sha: ${{ steps.snapshot.outputs.base_sha }}
     steps:
       - name: Prepare immutable source snapshots (no checkout or execution)
         id: snapshot
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
+          EVENT_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "::error::Invalid PR number"; exit 1; }
@@ -42,13 +52,15 @@ jobs:
           }
           head=$(jq -r .head.sha "$root/pr.json")
           base=$(jq -r .base.sha "$root/pr.json")
+          [[ -z "$EVENT_HEAD_SHA" || "$EVENT_HEAD_SHA" == "$head" ]] || { echo "::error::Outdated event; review the latest commit instead."; exit 1; }
+          jq -e '.draft == false and .base.ref == "main"' "$root/pr.json" >/dev/null || { echo "::error::Only ready PRs targeting main are eligible."; exit 1; }
           [[ "$head" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ ]]
           gh api "repos/$GITHUB_REPOSITORY/tarball/$head" > "$root/head.tar.gz"
           gh api "repos/$GITHUB_REPOSITORY/tarball/$base" > "$root/base.tar.gz"
           gh api -H 'Accept: application/vnd.github.v3.diff' "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" > "$root/work/changes.diff.txt"
           current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha + " " + .base.sha')
           [[ "$current" == "$head $base" ]] || { echo "::error::PR changed during snapshot; rerun."; exit 1; }
-          printf 'head_sha=%s\n' "$head" >> "$GITHUB_OUTPUT"
+          printf 'head_sha=%s\nbase_sha=%s\n' "$head" "$base" >> "$GITHUB_OUTPUT"
           export AUDIT_ROOT="$root" HEAD_SHA="$head" BASE_SHA="$base"
           python3 - <<'PY'
           import json, os, pathlib, tarfile
@@ -211,21 +223,28 @@ jobs:
       - name: Publish PR comment if head is unchanged
         env:
           GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ inputs.pr_number }}
+          PR_NUMBER: ${{ github.event.pull_request.number || inputs.pr_number }}
           HEAD_SHA: ${{ needs.audit.outputs.head_sha }}
+          BASE_SHA: ${{ needs.audit.outputs.base_sha }}
         run: |
           set -euo pipefail
-          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,8}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]]
-          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq '.head.sha')
-          [[ "$current" == "$HEAD_SHA" ]] || {
-            echo "::error::PR head changed; report preserved as an artifact. Rerun for current code."
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]{0,8}$ && "$HEAD_SHA" =~ ^[0-9a-f]{40}$ && "$BASE_SHA" =~ ^[0-9a-f]{40}$ ]]
+          current=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq 'select(.state == "open" and .draft == false) | .head.sha + " " + .base.sha')
+          [[ "$current" == "$HEAD_SHA $BASE_SHA" ]] || {
+            echo "::error::PR head/base or state changed; report preserved as an artifact. Rerun for current code."
             exit 1
           }
           report="$RUNNER_TEMP/audit-report/report.md"
           test -s "$report"
           {
-            printf '## OpenCode 深度静态审核 · GPT-6.2 Sol\n\n审核提交：\x60%s\x60\n\n' "$HEAD_SHA"
+            printf '<!-- newapi-opencode-review -->\n## OpenCode 深度静态审核 · GPT-6.2 Sol\n\n审核提交：\x60%s\x60 · 基准：\x60%s\x60\n\n' "$HEAD_SHA" "$BASE_SHA"
             printf '本报告由 AI 生成，未执行测试，不代表批准或合并。\n\n'
             cat "$report"
           } > "$RUNNER_TEMP/comment.md"
-          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          # Only replace our own marked bot comment. Never touch human comments.
+          comment_id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/comments?per_page=100" --jq '.[] | select(.user.login == "github-actions[bot]" and (.body | startswith("<!-- newapi-opencode-review -->"))) | .id' | tail -n 1)
+          if [[ "$comment_id" =~ ^[0-9]+$ ]]; then
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$comment_id" -F "body=@$RUNNER_TEMP/comment.md" >/dev/null
+          else
+            gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          fi
