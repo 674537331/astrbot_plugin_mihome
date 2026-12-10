@@ -543,11 +543,18 @@ class MiHomeControlTools:
             return "米家 API 或网络异常，请稍后重试。"
         return "插件内部执行异常。"
 
+    def _authorization_unchanged(self, event: Any, device: dict) -> bool:
+        if self.check_access(event):
+            return False
+        current, error = self._resolve_allowed_device(device["alias"])
+        return not error and current == device and not self._ensure_direct_control(current)
+
     async def control_device(
         self,
         event: Any,
         alias: str,
         operations: Any,
+        verify_state: bool = False,
     ) -> str:
         denied = self.check_access(event)
         if denied:
@@ -602,8 +609,19 @@ class MiHomeControlTools:
             if rate_limit_error:
                 return rate_limit_error
 
+            if type(verify_state) is not bool:
+                return "verify_state 必须为布尔值。"
+            try:
+                await self.plugin.client.preflight_properties(
+                    device["did"], translated, expected_model=device["model"],
+                )
+            except Exception:
+                return "批次预校验失败，未下发任何控制；请核对设备规格与属性值。"
             results = []
             for item in translated:
+                if not self._authorization_unchanged(event, device):
+                    results.append({"property": item["display_name"], "status": "failed", "reason": "控制权限或设备映射已变更"})
+                    continue
                 try:
                     confirmed = await self.plugin.client.set_property(
                         device["did"],
@@ -611,17 +629,17 @@ class MiHomeControlTools:
                         item["value"],
                         device["alias"],
                         expected_model=device["model"],
+                        authorization_guard=lambda: self._authorization_unchanged(event, device),
                     )
-                    results.append(
-                        {
-                            "property": item["display_name"],
-                            "status": (
-                                "success"
-                                if confirmed is True
-                                else "unconfirmed"
-                            ),
-                        }
-                    )
+                    result = {"property": item["display_name"],
+                              "status": "success" if confirmed is True else "unconfirmed"}
+                    if verify_state and self._authorization_unchanged(event, device):
+                        try:
+                            result["readback"] = await self.plugin.client.verify_property_state(
+                                device["did"], item["property"], item["value"], expected_model=device["model"])
+                        except Exception:
+                            result["readback"] = "unavailable"
+                    results.append(result)
                 except Exception as exc:
                     results.append(
                         {
@@ -651,8 +669,8 @@ class MiHomeControlTools:
                 },
                 "results": results,
                 "notice": (
-                    "操作按顺序执行，已完成项保留结果；unconfirmed 只表示"
-                    "网关已接收，不能据此声称设备已经完成操作。"
+                    "success 仅表示云端确认；unconfirmed 不代表设备完成。"
+                    "readback=matched 表示单次状态读取与目标一致，非物理效果保证。"
                 ),
             },
             ensure_ascii=False,
@@ -781,6 +799,8 @@ class MiHomeControlTools:
                 return rate_limit_error
 
             try:
+                if not self._authorization_unchanged(event, device):
+                    return "控制权限或设备映射已变更，未执行动作。"
                 if schema:
                     confirmed = await self.plugin.client.run_action_with_in(
                         device["did"],
@@ -788,6 +808,7 @@ class MiHomeControlTools:
                         in_params,
                         device["alias"],
                         expected_model=device["model"],
+                        authorization_guard=lambda: self._authorization_unchanged(event, device),
                     )
                 else:
                     confirmed = await self.plugin.client.run_action(
@@ -795,6 +816,7 @@ class MiHomeControlTools:
                         cloud_action,
                         device["alias"],
                         expected_model=device["model"],
+                        authorization_guard=lambda: self._authorization_unchanged(event, device),
                     )
                 action_name = reverse_actions.get(cloud_action, cloud_action)
                 if confirmed is False:

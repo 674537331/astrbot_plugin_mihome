@@ -121,6 +121,8 @@ class _Plugin:
         }
         self.client = types.SimpleNamespace(
             set_property=AsyncMock(return_value=True),
+            preflight_properties=AsyncMock(),
+            verify_property_state=AsyncMock(return_value="matched"),
             run_action=AsyncMock(),
             run_action_with_in=AsyncMock(),
             get_device_capabilities=AsyncMock(
@@ -2418,3 +2420,13 @@ class V830SafetyRegressionTests(unittest.TestCase):
         self.assertEqual(client_module.verified_legacy_properties("xiaomi.wifispeaker.oh2p", rows),
                          {"mute": "mute-2", "microphone-mute": "mute-4"})
         self.assertEqual(client_module.verified_legacy_properties("other", rows), {})
+
+
+class V830BatchRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_batch_preflight_failure_sends_no_writes(self):
+        plugin = _Plugin()
+        plugin.client.preflight_properties.side_effect = ValueError("range")
+        result = await control_module.MiHomeControlTools(plugin).control_device(
+            _Event(), "客厅空调", [{"prop": "on", "value": True}])
+        self.assertIn("未下发", result)
+        plugin.client.set_property.assert_not_awaited()

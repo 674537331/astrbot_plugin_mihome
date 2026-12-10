@@ -2171,13 +2171,58 @@ class MiHomeClient:
         ):
             raise MiHomeControlError("device_model_changed")
 
+    async def preflight_properties(self, did: str, operations: list[dict], *, expected_model: str) -> None:
+        """Validate the entire batch against the live schema before any write."""
+        self._check_idle()
+        self._check_api()
+        async with self._api_operation():
+            device = await self._run_sync_call(self._prepare_device_sync, did,
+                                               warn_after=15.0, operation="校验控制批次")
+            self._check_expected_device(device, expected_model)
+            seen = set()
+            for item in operations:
+                method = self._build_property_method(device, did, item["property"], item["value"])
+                identity = (method["siid"], method["piid"])
+                if identity in seen:
+                    raise MiHomeControlError("duplicate_property_identity")
+                seen.add(identity)
+
+    async def verify_property_state(self, did: str, prop: str, value: Any, *, expected_model: str) -> str:
+        """Single optional readback; never retry a write or disclose the observed value."""
+        self._check_idle()
+        self._check_api()
+        async with self._api_operation():
+            device = await self._run_sync_call(self._prepare_device_sync, did,
+                                               warn_after=15.0, operation="准备状态复核")
+            self._check_expected_device(device, expected_model)
+            method = self._build_property_method(device, did, prop, value)
+            info = device.prop_list[prop]
+            readable, _ = self._parse_rw_field(getattr(info, "rw", None))
+            if not readable:
+                return "unavailable"
+            expected = method.pop("value")
+            response = await self._run_sync_call(self.api.get_devices_prop, [method],
+                                               warn_after=15.0, operation="复核属性状态")
+            items = response if isinstance(response, list) else [response]
+            matches = [item for item in items if isinstance(item, dict)
+                       and type(item.get("code")) is int and item["code"] == 0
+                       and all(item.get(k) == v for k, v in method.items()) and "value" in item]
+            if len(matches) != 1:
+                return "unavailable"
+            actual = matches[0]["value"]
+            if type(expected) is bool or type(actual) is bool:
+                same = type(actual) is type(expected) and actual == expected
+            else:
+                same = actual == expected
+            return "matched" if same else "different"
+
     async def set_property(
         self,
         did: str,
         prop: str,
         value: Any,
         device_name: str = "",
-        *, expected_model: str | None = None,
+        *, expected_model: str | None = None, authorization_guard=None,
     ) -> bool:
         self._check_idle()
         self._check_api()
@@ -2200,6 +2245,8 @@ class MiHomeClient:
                     prop,
                     value,
                 )
+                if authorization_guard is not None and not authorization_guard():
+                    raise MiHomeControlError("control_permission_changed")
                 response = await self._run_sync_call(
                     self.api.set_devices_prop,
                     method,
@@ -2217,7 +2264,7 @@ class MiHomeClient:
         did: str,
         action: str,
         device_name: str = "",
-        *, expected_model: str | None = None,
+        *, expected_model: str | None = None, authorization_guard=None,
     ) -> bool:
         self._check_idle()
         self._check_api()
@@ -2235,6 +2282,8 @@ class MiHomeClient:
                 )
                 self._check_expected_device(device, expected_model)
                 method = self._build_action_method(device, did, action)
+                if authorization_guard is not None and not authorization_guard():
+                    raise MiHomeControlError("control_permission_changed")
                 response = await self._run_sync_call(
                     self.api.run_action,
                     method,
@@ -2253,7 +2302,7 @@ class MiHomeClient:
         action: str,
         in_params: List[Dict[str, Any]],
         device_name: str = "",
-        *, expected_model: str | None = None,
+        *, expected_model: str | None = None, authorization_guard=None,
     ) -> bool:
         """按 MIoT ``in`` 数组执行已验证过参数结构的动作。"""
 
@@ -2280,6 +2329,8 @@ class MiHomeClient:
                     validate_broadcast(in_params[0].get("value"))
                     self._reserve_broadcast(did)
                 method["in"] = in_params
+                if authorization_guard is not None and not authorization_guard():
+                    raise MiHomeControlError("control_permission_changed")
                 response = await self._run_sync_call(
                     self.api.run_action,
                     method,

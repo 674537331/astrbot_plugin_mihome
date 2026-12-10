@@ -1549,6 +1549,7 @@ class MiHomeControlPlugin(Star):
         event: AstrMessageEvent,
         device_alias: str,
         operations: List[Dict[str, Any]],
+        verify_state: bool = False,
     ) -> str:
         """
         顺序设置白名单内米家设备的一个或多个静态可写属性。
@@ -1561,11 +1562,13 @@ class MiHomeControlPlugin(Star):
         Args:
             device_alias(string): 管理员已加入控制白名单的精确设备别名
             operations(array[object]): 操作数组，每项格式为 {"prop": "属性", "value": "值"}
+            verify_state(boolean): 是否在写入后额外读取一次状态，默认 false
         """
         return await self.control_tools.control_device(
             event,
             device_alias,
             operations,
+            verify_state=verify_state,
         )
 
     @filter.llm_tool(name="call_mihome_action")
