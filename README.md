@@ -63,7 +63,7 @@
 
 运行环境要求：
 
-* AstrBot `>= 4.24.2`
+* AstrBot `>= 4.26.0`（4.24.2 缺少 `astrbot.api.web`，无法加载管理页插件）
 * Python `>= 3.10, < 4.0`
 * `mijiaAPI==5.0.0`
 * `httpx[socks]==0.28.1`
@@ -450,7 +450,7 @@ python tools/maintenance/performance_baseline.py --include-tests
 
 | 现象 | 可能原因与建议 |
 | :--- | :--- |
-| 看不到“米家管理” | 确认 AstrBot `>= 4.24.2`，更新后重载插件或重启 AstrBot。 |
+| 看不到“米家管理” | 确认 AstrBot `>= 4.26.0`（4.24.2 缺少 `astrbot.api.web`，无法加载管理页插件），更新后重载插件或重启 AstrBot。 |
 | 设备找不到 / 共享异常 | 建议优先使用设备主账号扫码登录，并确认账号地区一致。 |
 | 设备拒绝请求 | 可能修改了只读属性或值越界。请参考 `/米家帮助`。 |
 | 详情页只有英文菜单 | 设备未内置且未配置类别。请检查 `device_category_map`。 |

@@ -1531,8 +1531,8 @@ class MiHomeControlPlugin(Star):
         2. 本工具只返回静态画像概览；云端观测请使用 inspect_mihome_device。
         3. direct_control_supported=false 的设备只能检查，不能直接控制。
         Args:
-            offset(integer): 分页起点，默认 0
-            limit(integer): 每页数量，1–50，默认 50
+            offset(number): 分页起点，默认 0
+            limit(number): 每页数量，1–50，默认 50
             query(string): 可选别名关键词
         """
         return await self.control_tools.list_devices(event, offset=offset, limit=limit, query=query)
