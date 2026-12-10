@@ -2430,3 +2430,15 @@ class V830BatchRegressionTests(unittest.IsolatedAsyncioTestCase):
             _Event(), "客厅空调", [{"prop": "on", "value": True}])
         self.assertIn("未下发", result)
         plugin.client.set_property.assert_not_awaited()
+
+
+class V830PaginationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_pagination_retains_exact_allowlist_and_validates_limits(self):
+        plugin = _Plugin(allowed=["客厅空调", "其他"])
+        tools = control_module.MiHomeControlTools(plugin)
+        page = json.loads(await tools.list_devices(_Event(), limit=1))
+        self.assertEqual(page["total"], 2)
+        self.assertEqual(page["next_offset"], 1)
+        self.assertEqual(page["devices"][0]["alias"], "客厅空调")
+        self.assertIsNone(json.loads(await tools.list_devices(_Event(), query="客厅"))["next_offset"])
+        self.assertIn("分页参数无效", await tools.list_devices(_Event(), limit=51))
