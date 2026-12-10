@@ -1,45 +1,46 @@
-# NewAPI 双模型代码审核
+# NewAPI 双模型按需代码审核
 
-此功能仅增加 CI，不改变插件版本、运行依赖、配置、登录凭证或业务代码。
+本部署只修改 GitHub Actions 与使用说明，不改变插件版本、依赖、配置、登录凭证或业务代码。
 
-## 安装
+## 触发方式
 
-1. 在仓库 Settings → Secrets and variables → Actions 新增两个 Repository secrets：
-   - NEWAPI_BASE_URL：可由 GitHub 托管 Runner 访问的 HTTPS OpenAI 兼容地址，以 /v1 结尾，不加末尾斜杠。
-   - NEWAPI_KEY：建议使用 NewAPI 专用令牌，仅允许 gemini-4-hydrogen 与 gpt-6.2-sol，并设置合理的额度。
-2. 将部署 PR 合并到 main。两个工作流都需要默认分支上的可信配置。
-3. 不要在代码、PR 评论、Actions 日志或聊天中粘贴令牌。
+在目标为 main 的同仓库开放 PR 的 Conversation 评论区，由仓库所有者发送以下任意一条完整命令：
 
-## PR-Agent（日常审核）
+| 模型 | 推荐命令 | 等效命令 |
+| --- | --- | --- |
+| PR-Agent / gemini-4-hydrogen | @github-actions review | /review、@github-actions[bot] review、@newapi-review review |
+| OpenCode / gpt-6.2-sol | @github-actions deep-review | /deep-review、@github-actions[bot] deep-review、@newapi-review deep-review |
 
-- 模型：gemini-4-hydrogen，OpenAI 兼容协议；PR-Agent 固定版本 0.50.0。
-- 同仓库非草稿 PR 打开、重新打开、更新及转为 Ready 时自动审核。
-- OWNER、MEMBER、COLLABORATOR 可在开放 PR 评论区发送精确指令 /review 手动审核（不接受附加参数）。
-- 不 checkout，不运行 PR 代码，禁用仓库/全局 PR-Agent 配置覆盖、自动批准、自动描述及自动改进。
-- 若仓库或组织禁止 pull_request_target，请由管理员检查 Actions 事件策略；不要通过 checkout 外部 PR 来绕过限制。
-- 32k token 上下文上限；大型 PR 可能被裁剪，不能代替完整仓库审计。
+命令按完整评论匹配，不接收自由格式提示词或附加参数。@newapi-review 是文本别名，不是独立注册的 GitHub App。回复身份为 github-actions[bot]。两种审核独立触发，草稿 PR 也可以按需审核。普通评论、新建 PR、追加提交、重新打开或转为 Ready 均不会调用模型。其他 CI 工作流不受影响。保留 OpenCode 的 Actions 手动入口：选择 main 并输入 PR 编号，仅仓库所有者可执行。
 
-## OpenCode（自动深度审计）
+## 安装与权限
 
-- 模型：gpt-6.2-sol；OpenCode CLI 固定版本 2.5.0。
-- 同仓库非草稿 PR 创建、重新打开、推送新提交或转为 Ready 时自动审核，目标分支为 main，无需手动操作。
-- 如需重新审计已有 PR，可用 Actions → AI Review - OpenCode Deep Audit → Run workflow → Branch: main → 填写开放的同仓库 PR 编号（例如 29）。
-- GitHub Actions 对使用仓库 GITHUB_TOKEN 创建的事件存在递归触发限制；这类 PR 可由维护者手动补审。外部 fork PR 暂不自动审计。
-- 拉取 PR base/head 的提交快照与差异；将文本文件重命名为不可自动加载为 OpenCode 配置或指令的普通文本。manifest.json 记录原始文件路径、快照路径及省略项。
-- 跳过非普通文件、二进制文件、超过 1 MiB 的文件及常见凭证文件名；差异超过 8 MiB 或文本快照超过 30 MiB 时拒绝运行。这不是自动秘密扫描，已提交的敏感信息仍可能进入差异或源码上下文。
-- Agent 只允许读、搜索和匹配文件；禁止 shell、编辑、外部目录、联网工具、MCP 和额外模型供应商。不 checkout 或执行项目代码，不安装项目依赖，不执行测试。
-- 审计任务仅具有 GitHub 只读权限，Agent 进程不注入 GitHub token。独立发布任务在 PR head/base 未变化且仍开放、非草稿时发布或更新同一条带标记的 github-actions[bot] 评论；新提交自动取消同 PR 旧运行；报告 artifact 保存 7 天。报告与 Actions 日志可能公开，避免在仓库提交秘密。
-- 128k 上下文及 8192 输出 token 是初始保守配置，不代表已测得上游实际限制；超时 30 分钟。
-- 报告必须区分事实、疑点和未覆盖项。它不是强制状态检查，不批准、修改、合并代码。
+- 沿用仓库 Actions Secrets：NEWAPI_KEY 与 NEWAPI_BASE_URL（HTTPS，以 /v1 结尾，不加尾斜杠）。无需重新填写。
+- 合并本变更至 main 后，新评论触发可信主分支配置。仅需允许 issue_comment；OpenCode 若保留手动入口还需 workflow_dispatch。两个工作流已不使用 pull_request_target。
+- 过渡期间若旧自动审核仍开启，先在 Actions 页面禁用旧的两套 AI 工作流，避免将部署 PR 转为 Ready 时触发旧规则；合并后重新启用。
+- 不要将密钥写进源码或 PR 评论。建议限制 NewAPI 专用令牌的模型和额度。
 
-## 首次验证
+## PR-Agent
 
-1. 配置 Secrets 并合并部署 PR 后，新建一个非草稿同仓库测试 PR（目标 main），检查两套 Actions 是否自动触发并发布机器人评论。
-2. 推送新的测试提交，检查自动重新审核、旧运行取消、OpenCode 评论更新，以及 NewAPI 流式工具调用是否正常。已有 PR 可发送 /review 并手动补审 OpenCode。
-3. 观察 NewAPI 调用日志和额度，检查实际请求模型、错误码及耗时。
-4. 若模型返回 400/404/429，优先检查令牌分组、模型 ID、渠道、流式工具调用及上下文限制；不自动切换到其他模型。
-5. 若 Actions 权限限制导致评论失败，检查仓库 Actions 权限与组织策略，勿扩大 contents 写权限。
+- 固定 0.50.0 Docker 版本；使用 NewAPI OpenAI 兼容接口。
+- 通过 GitHub API 验证开放同仓库 PR，并将精确授权评论归一化成固定 CLI review 命令，不传入评论正文。
+- 不 checkout 或运行 PR 代码，禁用自动审批、自动描述、自动改进、仓库/全局配置覆盖。
+- 上下文配置 32k，超时 15 分钟；大型 PR 可能被裁剪，不能代替完整仓库审计。
+- 普通评论不会取消审核；再次发送同一 PR 的有效审核命令可取消旧审核。
+
+## OpenCode
+
+- 固定 OpenCode CLI 2.5.0；通过 NewAPI 调用 gpt-6.2-sol。
+- 拉取 base/head 提交文本快照、差异及路径 manifest，优先读取改动相关模块和直接调用链，跳过二进制、非普通文件、超过 1 MiB 文件及常见凭证文件名。差异超过 8 MiB 或文本快照超过 30 MiB 时拒绝运行。这不等同于秘密扫描。
+- 配置 64k 上下文、8192 输出 token、专用 reviewer agent 的 8 个模型步骤及 10 分钟任务超时。以上是成本控制配置，不保证整个任务的累计 token 硬上限，也不保证大 PR 完整覆盖。具体步数及压缩行为需端到端验证。
+- 仅允许读、搜索、匹配文件；禁止 Shell、编辑、外部目录、联网工具、MCP、额外模型供应商。不执行插件代码，不运行测试。
+- Agent 进程不注入 GitHub token，独立发布任务在 PR 仍开放、head/base 未变化时更新自身报告评论。有效的新审核命令可取消旧任务；普通评论不会取消正在执行的审计。报告 artifact 保存 7 天。
+- 不批准、修改、提交或合并代码；报告需明确未覆盖项。
+
+## 验证
+
+合并并启用工作流后，在开放 PR 上分别发送两种命令。查看 Actions 与 PR 评论，确认模型请求、CLI 调用、OpenCode 步数限制及评论发布正常。检查 NewAPI 日志与计费。此前自动版 PR-Agent 已成功运行，OpenCode 曾在执行阶段取消；本次按需版尚未完成端到端验证。普通评论可能产生跳过的 Actions 记录，但不会调用模型。
 
 ## 停用与回退
 
-在 Actions 界面禁用任一工作流可暂停审核；删除两个 workflow 文件及本文档即可撤销部署。原插件功能不受影响。不要将 AI 审核直接设为自动合并条件。
+可在 Actions 页面禁用任一工作流。请勿将 AI 审核设成强制合并检查或自动批准条件。
