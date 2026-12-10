@@ -414,6 +414,18 @@
           <strong>状态读取失败</strong>
           <p id="device-detail-error-message">请稍后重试。</p>
         </div>
+        <section class="device-extra" id="device-extra" aria-labelledby="device-extra-title">
+          <h3 id="device-extra-title">设备能力与历史快照</h3>
+          <p class="extra-note">设备规格仅供查看，规格可写不代表控制授权。快照为历史数据，不会替代实时状态。</p>
+          <div class="button-row">
+            <button class="button button-secondary" id="device-spec-load" type="button">查看能力</button>
+            <button class="button button-ghost" id="device-spec-refresh" type="button">刷新规格</button>
+            <button class="button button-ghost" id="device-snapshot-load" type="button">最后状态快照</button>
+          </div>
+          <p id="device-extra-message" class="extra-note" role="status"></p>
+          <div id="device-spec-results"></div>
+          <div id="device-snapshot-results"></div>
+        </section>
         <section class="camera-stream" id="camera-stream" aria-labelledby="camera-stream-title" hidden>
           <h3 id="camera-stream-title">摄像头直播</h3>
           <div class="button-row">

@@ -27,6 +27,9 @@ const ENDPOINTS = Object.freeze({
   devicesSync: "devices/sync",
   deviceMappings: "devices/mappings",
   deviceStatus: "devices/status",
+  deviceSpec: "devices/spec",
+  refreshSpec: "devices/spec/refresh",
+  deviceSnapshot: "devices/snapshot",
   cameraStream: "devices/camera/stream",
   scenes: "scenes",
   scenesSync: "scenes/sync",
@@ -1476,6 +1479,85 @@ function normalizeStateEntries(payload) {
   });
 }
 
+function renderDeviceSpec(spec) {
+  const panel = $("#device-spec-results");
+  panel.replaceChildren();
+  const props = Array.isArray(spec?.properties) ? spec.properties : [];
+  const actions = Array.isArray(spec?.actions) ? spec.actions : [];
+  panel.append(createElement("p", "extra-note",
+    (props.length + " 项属性 · " + actions.length + " 个动作")
+    + (spec?.truncated ? " · 已限制展示数量" : "")));
+  if (spec?.spec_type) panel.append(createElement("p", "extra-note", text(spec.spec_type)));
+  props.forEach((prop) => {
+    const row = createElement("div", "extra-capability");
+    const access = (text(prop.access).includes("r") ? "可读 " : "") + (text(prop.access).includes("w") ? "规格可写" : "");
+    row.append(createElement("strong", "", redact(prop.description || prop.name)),
+      createElement("small", "", [prop.name, prop.service, prop.type, access, prop.unit,
+        "SIID " + prop.siid + " / PIID " + prop.piid].filter(Boolean).join(" · ")));
+    if (Array.isArray(prop.range) && prop.range.length) {
+      row.append(createElement("small", "", "范围 / 步长：" + prop.range.join(" / ")));
+    }
+    if (Array.isArray(prop.enum) && prop.enum.length) {
+      row.append(createElement("small", "", "枚举：" + prop.enum.map((v) => text(v.value) + " " + redact(v.label)).join("、")));
+    }
+    panel.append(row);
+  });
+  actions.forEach((action) => {
+    const row = createElement("div", "extra-capability");
+    row.append(createElement("strong", "", redact(action.description || action.name)),
+      createElement("small", "", [action.name, action.service, "SIID " + action.siid + " / AIID " + action.aiid].filter(Boolean).join(" · ")),
+      createElement("small", "", "输入属性 ID：" + (action.in || []).join(", ") + "；输出属性 ID：" + (action.out || []).join(", ")));
+    panel.append(row);
+  });
+}
+
+function bindDeviceExtras(device, requestId, generation) {
+  const current = () => requestId === state.drawerRequestId && generation === state.dataGeneration;
+  const buttons = ["#device-spec-load", "#device-spec-refresh", "#device-snapshot-load"].map((id) => $(id));
+  $("#device-spec-results").replaceChildren();
+  $("#device-snapshot-results").replaceChildren();
+  setText("#device-extra-message", "");
+  const run = async (button, handler) => {
+    if (buttons.some((item) => item.disabled)) return;
+    buttons.forEach((item) => { item.disabled = true; });
+    setButtonLoading(button, true);
+    setText("#device-extra-message", "正在读取…");
+    try {
+      await handler();
+      if (current()) setText("#device-extra-message", "");
+    } catch (error) {
+      if (current()) setText("#device-extra-message", getErrorMessage(error));
+    } finally {
+      if (current()) {
+        setButtonLoading(button, false);
+        buttons.forEach((item) => { item.disabled = false; });
+      }
+    }
+  };
+  const target = { alias: device.alias, did: device.did };
+  buttons.forEach((button) => setButtonLoading(button, false));
+  buttons[0].onclick = () => run(buttons[0], async () => {
+    const result = await apiGet(ENDPOINTS.deviceSpec, target);
+    if (current()) renderDeviceSpec(result.spec || {});
+  });
+  buttons[1].onclick = () => run(buttons[1], async () => {
+    const result = await apiPost(ENDPOINTS.refreshSpec, target);
+    if (current()) renderDeviceSpec(result.spec || {});
+  });
+  buttons[2].onclick = () => run(buttons[2], async () => {
+    const result = await apiGet(ENDPOINTS.deviceSnapshot, target);
+    if (!current()) return;
+    const panel = $("#device-snapshot-results");
+    panel.replaceChildren(createElement("p", "extra-note",
+      "历史快照 · 非实时 · " + formatTime(result.captured_at, "时间未知")));
+    Object.entries(result.states || {}).forEach(([key, value]) => {
+      const row = createElement("div", "extra-capability");
+      row.append(createElement("strong", "", redact(key)), createElement("small", "", redact(value)));
+      panel.append(row);
+    });
+  });
+}
+
 async function showDeviceStatus(device) {
   const savedAlias = device ? text(state.originalMappings.get(device.did)?.alias).trim() : "";
   if (!savedAlias) {
@@ -1500,6 +1582,7 @@ async function showDeviceStatus(device) {
   $(".device-drawer .icon-button").focus();
 
   const generation = state.dataGeneration;
+  bindDeviceExtras(savedDevice, requestId, generation);
   try {
     const payload = await apiGet(ENDPOINTS.deviceStatus, { alias: savedAlias, did: device.did });
     if (

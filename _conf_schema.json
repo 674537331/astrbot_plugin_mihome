@@ -5,9 +5,10 @@
     "editor_mode": true,
     "editor_language": "json",
     "editor_theme": "vs-dark",
-    "obvious_hint": true,
+    "obvious_hint": false,
     "default": "{}",
-    "hint": "推荐在插件详情页打开“米家管理”，同步设备后可视化配置别名。此处保留为高级兼容入口：请填写合法 JSON，键(Key)是设备别名，值(Value)是设备 DID；这里填写的是 DID，不是 model。"
+    "hint": "由米家管理页面维护；保留原配置键和 JSON 格式，用于已有配置兼容。",
+    "invisible": true
   },
   "device_category_map": {
     "description": "设备类别映射（按别名）非必选项",
@@ -15,9 +16,10 @@
     "editor_mode": true,
     "editor_language": "json",
     "editor_theme": "vs-dark",
-    "obvious_hint": true,
+    "obvious_hint": false,
     "default": "{}",
-    "hint": "推荐在插件详情页打开“米家管理”，通过下拉菜单选择类别。此处保留为高级兼容入口：键(Key)必须与 device_map 中的设备别名完全一致；值(Value)须为插件支持的合法类别。"
+    "hint": "由米家管理页面维护；保留原配置键和 JSON 格式，用于已有配置兼容。",
+    "invisible": true
   },
   "scene_tool": {
     "description": "米家场景 LLM Tool 配置",

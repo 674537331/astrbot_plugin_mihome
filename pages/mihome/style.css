@@ -866,3 +866,12 @@ svg { display: block; fill: currentColor; }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition-duration: .01ms !important; }
 }
+
+/* Public capabilities and historical observations are visually separate from live state. */
+.device-extra { margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+.device-extra h3 { margin: 0 0 10px; font-size: 14px; }
+.extra-note { font-size: 11px; color: var(--text-secondary); overflow-wrap: anywhere; }
+.extra-note:empty { display: none; }
+.extra-capability { display: grid; gap: 4px; padding: 9px 0; border-bottom: 1px solid var(--line); overflow-wrap: anywhere; }
+.extra-capability small { font-size: 11px; color: var(--text-secondary); }
+#device-snapshot-results:not(:empty) { margin-top: 12px; padding: 10px; border: 1px dashed var(--line); border-radius: 10px; }
