@@ -725,6 +725,25 @@ class ClientCompatibilityTests(unittest.TestCase):
             client._prepare_device_sync("did-1")
         client._load_or_fetch_device_spec.assert_not_called()
 
+    def test_directory_cache_shared_between_devices_and_scoped_to_api(self):
+        client = object.__new__(client_module.MiHomeClient)
+        row = {"did": "a", "model": "model.a", "token": "not retained"}
+        first_api = types.SimpleNamespace(get_devices_list=MagicMock(return_value=[row]))
+        client.api = first_api
+        with patch.object(client_module.time, "monotonic", return_value=100.0):
+            client._get_device_directory("own", first_api.get_devices_list, "own")
+            cached, stamp = client._get_device_directory("own", first_api.get_devices_list, "own")
+        self.assertEqual(stamp, 100.0)
+        self.assertNotIn("token", cached[0])
+        first_api.get_devices_list.assert_called_once()
+        client.api = types.SimpleNamespace(get_devices_list=MagicMock(return_value=[]))
+        with patch.object(client_module.time, "monotonic", return_value=101.0):
+            rows, _ = client._get_device_directory("own", client.api.get_devices_list, "own")
+        self.assertEqual(rows, [])
+        client.api.get_devices_list.assert_called_once()
+        client._clear_prepared_device_cache()
+        self.assertEqual(client._directory_cache, {})
+
     def test_expected_model_guard_rejects_stale_profile(self):
         with self.assertRaisesRegex(client_module.MiHomeControlError, "device_model_changed"):
             client_module.MiHomeClient._check_expected_device(
@@ -1827,6 +1846,33 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["readable"]["temperature"], "26.12°C")
         self.assertIn("relative_humidity", result["readable_keys"])
         self.assertIn("unknown", result["readable_keys"])
+
+    async def test_snapshot_is_scoped_and_never_contains_arbitrary_strings(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client._login_status = client_module.LOGIN_IDLE
+        client._api_lock = asyncio.Lock()
+        client.data_manager = MagicMock()
+        urn = "urn:miot-spec-v2:device:light:0000A001:example-light:1"
+        client.data_manager.load_state.return_value = {
+            "did_to_model": {"did": "example.light.v1"},
+            "did_to_spec_type": {"did": urn},
+        }
+        client.api = types.SimpleNamespace(get_devices_prop=MagicMock(return_value=[
+            {"did": "did", "siid": 2, "piid": 1, "code": 0, "value": 25},
+            {"did": "did", "siid": 2, "piid": 2, "code": 0, "value": "secret-text"},
+        ]))
+        device = types.SimpleNamespace(model="example.light.v1", spec_type=urn, prop_list={
+            "temperature": types.SimpleNamespace(rw="r", method={"siid": 2, "piid": 1}, unit="celsius"),
+            "mode": types.SimpleNamespace(rw="r", method={"siid": 2, "piid": 2}),
+        })
+        client._prepare_device_sync = MagicMock(return_value=device)
+        result = await client.get_device_props("did", ["temperature", "mode"])
+        self.assertIn("mode", result["readable"])
+        snapshot = await client.get_status_snapshot("did")
+        self.assertTrue(snapshot["is_snapshot"])
+        self.assertEqual(snapshot["states"], {"temperature": "25°C"})
+        client.api = types.SimpleNamespace()
+        self.assertIsNone(await client.get_status_snapshot("did"))
 
     async def test_batch_status_propagates_auth_failure(self):
         client = object.__new__(client_module.MiHomeClient)

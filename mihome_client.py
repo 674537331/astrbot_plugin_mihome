@@ -82,6 +82,10 @@ SPEC_V2_CACHE_TTL = 7 * 24 * 3600
 SPEC_V2_MAX_CACHE_BYTES = 8 * 1024 * 1024
 PREPARED_DEVICE_CACHE_TTL = 60.0
 PREPARED_DEVICE_CACHE_MAX_SIZE = 64
+DEVICE_DIRECTORY_TTL = 60.0
+MAX_CACHED_DIRECTORY_ROWS = 2048
+STATUS_SNAPSHOT_TTL = 24 * 3600
+MAX_STATUS_SNAPSHOTS = 128
 WORKER_QR_PAYLOAD_START = "[WORKER_QR_LOGIN_URL]"
 WORKER_QR_PAYLOAD_END = "[/WORKER_QR_LOGIN_URL]"
 MAX_LOGIN_URL_LENGTH = 8192
@@ -162,6 +166,7 @@ class MiHomeClient:
 
     def _initialize_api(self) -> None:
         self._clear_prepared_device_cache()
+        self._status_snapshots = OrderedDict()
         self.api = None
         if not self.data_manager.auth_storage_is_secure():
             raise MiHomeClientError(
@@ -175,6 +180,34 @@ class MiHomeClient:
         cache = getattr(self, "_prepared_device_cache", None)
         if cache is not None:
             cache.clear()
+        self._directory_cache = {}
+
+    def _remember_device_directory(self, key: str, rows: list) -> float:
+        now = time.monotonic()
+        cache = getattr(self, "_directory_cache", None)
+        if cache is None:
+            cache = self._directory_cache = {}
+        # Avoid retaining any unrelated cloud response fields or large directories.
+        if len(rows) > MAX_CACHED_DIRECTORY_ROWS:
+            cache.pop(key, None)
+            return now
+        safe_rows = [
+            {field: item.get(field) for field in ("did", "name", "model", "spec_type")}
+            for item in rows if isinstance(item, dict)
+        ]
+        cache[key] = (now, self.api, safe_rows)
+        return now
+
+    def _get_device_directory(self, key: str, getter, label: str) -> tuple[list, float]:
+        cache = getattr(self, "_directory_cache", {})
+        entry = cache.get(key)
+        if entry is not None:
+            stamp, api, rows = entry
+            if api is self.api and 0 <= time.monotonic() - stamp < DEVICE_DIRECTORY_TTL:
+                return rows, stamp
+            cache.pop(key, None)
+        rows = self._read_device_directory(getter, label)
+        return rows, self._remember_device_directory(key, rows)
 
     def _get_prepared_device_cache(self) -> OrderedDict:
         cache = getattr(self, "_prepared_device_cache", None)
@@ -881,9 +914,8 @@ class MiHomeClient:
                 return cached_device
             cache.pop(target_did, None)
 
-        devices = self._read_device_directory(
-            self.api.get_devices_list,
-            "自有设备列表",
+        devices, directory_stamp = self._get_device_directory(
+            "own", self.api.get_devices_list, "自有设备列表",
         )
         matches = [
             item
@@ -898,9 +930,8 @@ class MiHomeClient:
                 None,
             )
             if callable(get_shared_devices):
-                shared_devices = self._read_device_directory(
-                    get_shared_devices,
-                    "共享设备列表",
+                shared_devices, directory_stamp = self._get_device_directory(
+                    "shared", get_shared_devices, "共享设备列表",
                 )
                 matches = [
                     item
@@ -911,6 +942,8 @@ class MiHomeClient:
         if not matches:
             raise DeviceNotFoundError(did)
 
+        if len(matches) != 1:
+            raise MiHomeDeviceDirectoryError("设备 DID 重复，无法可靠识别目标")
         device_row = matches[0]
         model = str(device_row.get("model", "")).strip()
         raw_urn = device_row.get("spec_type")
@@ -1002,7 +1035,8 @@ class MiHomeClient:
                 f"actions={skipped_actions}"
             )
 
-        cache[target_did] = (time.monotonic(), self.api, device)
+        # A prepared object cannot outlive the source directory identity.
+        cache[target_did] = (min(directory_stamp, time.monotonic()), self.api, device)
         cache.move_to_end(target_did)
         while len(cache) > PREPARED_DEVICE_CACHE_MAX_SIZE:
             cache.popitem(last=False)
@@ -1496,6 +1530,16 @@ class MiHomeClient:
                     raise MiHomeClientError(
                         "设备缓存保存失败，请检查插件数据目录"
                     )
+                self._remember_device_directory("own", own)
+                if not shared_error:
+                    self._remember_device_directory("shared", shared)
+                snapshots = getattr(self, "_status_snapshots", {})
+                for did, snapshot in list(snapshots.items()):
+                    if (did in merged and (
+                            snapshot["model"] != did_to_model.get(did)
+                            or snapshot["spec_type"] != did_to_spec_type.get(did)
+                        )) or (did not in merged and not shared_error):
+                        snapshots.pop(did, None)
                 return list(merged.values())
         except asyncio.TimeoutError as e:
             self.data_manager.update_state(last_login_error="拉取云端设备列表超时")
@@ -1706,6 +1750,61 @@ class MiHomeClient:
         except Exception as e:
             return {"__error__": f"接口异常:{type(e).__name__}"}
 
+    @staticmethod
+    def _snapshot_key_safe(key: str) -> bool:
+        # Only ordinary environmental/operational scalars; never cache arbitrary
+        # strings, camera URLs, account data or vendor diagnostic properties.
+        return key in {
+            "on", "temperature", "target_temperature", "relative_humidity",
+            "humidity", "pm2.5_density", "pm25_density", "co2_density",
+            "electric_power", "power_consumption", "battery_level",
+            "brightness", "color_temperature", "fan_level", "mode",
+            "filter_life_level", "filter_left_time", "filter_used_time",
+            "water_level", "cleaning_area", "cleaning_time",
+        }
+
+    def _remember_status(self, did: str, device: Any, values: dict) -> None:
+        if not values:
+            return
+        model = getattr(device, "model", "")
+        urn = getattr(device, "spec_type", "")
+        if not isinstance(model, str) or not model:
+            return
+        try:
+            urn = validate_urn(urn)
+        except SpecError:
+            return
+        snapshots = getattr(self, "_status_snapshots", None)
+        if snapshots is None:
+            snapshots = self._status_snapshots = OrderedDict()
+        snapshots[did] = {
+            "api": self.api, "model": model, "spec_type": urn,
+            "captured_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+            "monotonic": time.monotonic(), "values": dict(values),
+        }
+        snapshots.move_to_end(did)
+        while len(snapshots) > MAX_STATUS_SNAPSHOTS:
+            snapshots.popitem(last=False)
+
+    async def get_status_snapshot(self, did: str) -> Optional[Dict[str, Any]]:
+        """Admin-facing, in-memory last observation; never a live LLM result."""
+        self._check_idle()
+        self._check_api()
+        async with self._api_operation():
+            snapshots = getattr(self, "_status_snapshots", {})
+            snapshot = snapshots.get(did)
+            if not snapshot or snapshot["api"] is not self.api:
+                return None
+            if not 0 <= time.monotonic() - snapshot["monotonic"] <= STATUS_SNAPSHOT_TTL:
+                snapshots.pop(did, None)
+                return None
+            state = self.data_manager.load_state()
+            if (state.get("did_to_model", {}).get(did) != snapshot["model"]
+                    or state.get("did_to_spec_type", {}).get(did) != snapshot["spec_type"]):
+                return None
+            return {"captured_at": snapshot["captured_at"],
+                    "states": dict(snapshot["values"]), "is_snapshot": True}
+
     async def get_device_props(
         self,
         did: str,
@@ -1774,6 +1873,7 @@ class MiHomeClient:
                         result["writable"].append(norm_k)
 
                 if readable_keys:
+                    snapshot_values = {}
                     normalized_targets = list(
                         dict.fromkeys(self._normalize_key(k) for k in readable_keys if k)
                     )
@@ -1840,9 +1940,15 @@ class MiHomeClient:
                                 result["readable"][norm_k] = self._format_readable_value(
                                     device, norm_k, prop_info, item["value"],
                                 )
+                                raw_value = item["value"]
+                                if (self._snapshot_key_safe(norm_k)
+                                        and type(raw_value) in (bool, int, float)
+                                        and (type(raw_value) is not float or math.isfinite(raw_value))):
+                                    snapshot_values[norm_k] = result["readable"][norm_k]
                             except (TypeError, ValueError, OverflowError):
                                 result["readable_keys"].append(norm_k)
 
+                    self._remember_status(did, device, snapshot_values)
                     return result
 
                 return result
@@ -2177,4 +2283,5 @@ class MiHomeClient:
                         f"[MiHome] 关闭云端会话失败: {type(exc).__name__}"
                     )
             self._clear_prepared_device_cache()
+            self._status_snapshots = OrderedDict()
             self.api = None
