@@ -51,6 +51,7 @@ from .device_profiles import (
 from .mihome_client import MiHomeAuthError, MiHomeClientError, MiHomeControlError
 from ._miot_spec_v2 import SpecError, device_type
 from .speaker_policy import SPEAKER_MODEL, MAX_BROADCAST_DEVICES, speaker_settings, speaker_allowed, validate_broadcast
+from .statistics_policy import LOCAL_DAYS, CLOUD_DAYS
 
 # Display-only suggestions, never a permission grant.
 MIOT_CATEGORY_SUGGESTIONS = {
@@ -467,6 +468,7 @@ class MiHomeWebAPI:
         register("GET", "/devices/spec", self.get_device_spec, "米家 WebUI：公开设备规格")
         register("POST", "/devices/spec/refresh", self.refresh_device_spec, "米家 WebUI：刷新设备规格")
         register("GET", "/devices/snapshot", self.get_device_snapshot, "米家 WebUI：最后状态快照")
+        register("GET", "/devices/statistics", self.get_device_statistics, "米家 WebUI：历史统计")
         register("GET", "/devices/speaker/settings", self.get_speaker_settings, "米家 WebUI：独立播报授权")
         register("POST", "/devices/speaker/settings", self.save_speaker_settings, "米家 WebUI：保存独立播报授权")
         register("POST", "/devices/speaker/broadcast", self.broadcast_speaker, "米家 WebUI：文本播报")
@@ -1578,6 +1580,30 @@ class MiHomeWebAPI:
             if snapshot is None:
                 raise WebAPIError("本次运行没有该设备的有效历史快照。", 404)
         return _sensitive_json_response({"ok": True, "alias": alias, **snapshot})
+
+    async def get_device_statistics(self):
+        source = request.query.get("source")
+        raw_days = request.query.get("days")
+        allowed = LOCAL_DAYS if source == "observed" else CLOUD_DAYS if source == "cloud" else ()
+        if not isinstance(raw_days, str) or not raw_days.isascii() or not raw_days.isdecimal():
+            raise WebAPIError("历史时间范围无效。")
+        if len(raw_days) > 3 or int(raw_days) not in allowed:
+            raise WebAPIError("历史时间范围无效。")
+        days = int(raw_days)
+        self._ensure_operation_available()
+        async with self._operation_lock:
+            alias, did = self._resolve_saved_target(request.query)
+            try:
+                if source == "observed":
+                    result = await self._client.get_observed_history(did, days)
+                else:
+                    result = await self._client.get_cloud_energy_history(did, days)
+            except MiHomeControlError as exc:
+                reason = str(exc)
+                if reason in {"statistics_unsupported", "statistics_schema_mismatch"}:
+                    raise WebAPIError("当前型号尚无已核对的云端统计协议。可查看本次运行采集的本地历史。", 422) from exc
+                raise WebAPIError("云端统计响应无效或读取失败。", 502) from exc
+        return _sensitive_json_response({"ok": True, "alias": alias, **result})
 
     def _speaker_revision(self) -> str:
         return self._config_revision(("device_map", "speaker_tool"))

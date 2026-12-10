@@ -238,6 +238,7 @@ class WebAPIBehaviorTests(unittest.TestCase):
                 ("devices/spec", "GET"),
                 ("devices/spec/refresh", "POST"),
                 ("devices/snapshot", "GET"),
+                ("devices/statistics", "GET"),
                 ("devices/speaker/settings", "GET"),
                 ("devices/speaker/settings", "POST"),
                 ("devices/speaker/broadcast", "POST"),
@@ -327,6 +328,25 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.set_request_payload({"alias": "音箱", "did": "speaker-b", "text": "测试"})
         denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
         self.assertEqual(denied["status_code"], 403)
+
+    def test_statistics_range_and_target_validation(self):
+        api, plugin = self.build_api({"device_map": {"灯": "device-a"}})
+        plugin.client.get_observed_history = AsyncMock(return_value={"points": []})
+        handler = self.web._safe_handler(api.get_device_statistics)
+        with patch.object(self.web.request, "query", {
+            "alias": "灯", "did": "device-a", "source": "observed", "days": "999",
+        }):
+            self.assertEqual(asyncio.run(handler())["status_code"], 400)
+        with patch.object(self.web.request, "query", {
+            "alias": "灯", "did": "wrong", "source": "observed", "days": "1",
+        }):
+            self.assertEqual(asyncio.run(handler())["status_code"], 409)
+        plugin.client.get_observed_history.assert_not_awaited()
+        with patch.object(self.web.request, "query", {
+            "alias": "灯", "did": "device-a", "source": "observed", "days": "1",
+        }):
+            self.assertTrue(asyncio.run(handler())["payload"]["ok"])
+        plugin.client.get_observed_history.assert_awaited_once_with("device-a", 1)
 
     def test_diagnostics_can_exclude_cached_errors(self):
         api, _ = self.build_api()

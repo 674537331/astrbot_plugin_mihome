@@ -1911,8 +1911,37 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
         snapshot = await client.get_status_snapshot("did")
         self.assertTrue(snapshot["is_snapshot"])
         self.assertEqual(snapshot["states"], {"temperature": "25°C"})
+        history = await client.get_observed_history("did", 1)
+        self.assertEqual(history["metrics"], ["temperature"])
+        self.assertEqual(history["points"][0]["values"], {"temperature": "25°C"})
         client.api = types.SimpleNamespace()
         self.assertIsNone(await client.get_status_snapshot("did"))
+        self.assertEqual((await client.get_observed_history("did", 1))["points"], [])
+
+    async def test_cloud_statistics_uses_documented_model_and_never_evaluates_values(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client._login_status = client_module.LOGIN_IDLE
+        client._api_lock = asyncio.Lock()
+        client.data_manager = MagicMock()
+        now = int(client_module.time.time())
+        client.api = types.SimpleNamespace(get_statistics=MagicMock(return_value=[
+            {"time": now - 10, "value": "[3.2]"},
+            {"time": now - 20, "value": "__import__('os').system('no')"},
+            {"time": now - 30, "value": "[true]"},
+        ]))
+        device = types.SimpleNamespace(model="lumi.acpartner.mcn04", _miot_spec_metadata={
+            "properties": [{"short_name": "power-consumption", "rw": "r",
+                            "method": {"siid": 7, "piid": 1}}],
+        })
+        client._prepare_device_sync = MagicMock(return_value=device)
+        result = await client.get_cloud_energy_history("did", 30)
+        self.assertEqual(result["points"], [{"timestamp": now - 10, "value": 3.2}])
+        self.assertEqual(result["unit"], "")
+        self.assertEqual(client.api.get_statistics.call_args.args[0]["key"], "7.1")
+        device.model = "unknown.plug"
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "statistics_unsupported"):
+            await client.get_cloud_energy_history("did", 30)
+        self.assertEqual(client.api.get_statistics.call_count, 1)
 
     async def test_batch_status_propagates_auth_failure(self):
         client = object.__new__(client_module.MiHomeClient)

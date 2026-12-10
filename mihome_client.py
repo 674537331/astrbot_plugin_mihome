@@ -70,6 +70,10 @@ except ImportError:
 from .data_manager import MiHomeDataManager  # noqa: E402
 from .device_profiles import CAMERA_HLS_MODEL, get_model_profile  # noqa: E402
 from .speaker_policy import SPEAKER_MODEL, BROADCAST_COOLDOWN, validate_broadcast  # noqa: E402
+from .statistics_policy import (  # noqa: E402
+    LOCAL_METRICS, LOCAL_DAYS, CLOUD_DAYS, CLOUD_ENERGY_MODEL,
+    CLOUD_ENERGY_METHOD, MAX_HISTORY_POINTS, parse_cloud_statistics,
+)
 from ._miot_spec_v2 import (  # noqa: E402
     SpecError, cache_filename as miot_cache_filename, service_qualified_aliases, validate_urn,
 )
@@ -168,6 +172,7 @@ class MiHomeClient:
     def _initialize_api(self) -> None:
         self._clear_prepared_device_cache()
         self._status_snapshots = OrderedDict()
+        self._observed_history = OrderedDict()
         self._broadcast_cooldowns = {}
         self.api = None
         if not self.data_manager.auth_storage_is_secure():
@@ -1537,13 +1542,14 @@ class MiHomeClient:
                 self._remember_device_directory("own", own)
                 if not shared_error:
                     self._remember_device_directory("shared", shared)
-                snapshots = getattr(self, "_status_snapshots", {})
-                for did, snapshot in list(snapshots.items()):
-                    if (did in merged and (
-                            snapshot["model"] != did_to_model.get(did)
-                            or snapshot["spec_type"] != did_to_spec_type.get(did)
-                        )) or (did not in merged and not shared_error):
-                        snapshots.pop(did, None)
+                for cache_name in ("_status_snapshots", "_observed_history"):
+                    cache = getattr(self, cache_name, {})
+                    for did, record in list(cache.items()):
+                        if (did in merged and (
+                                record["model"] != did_to_model.get(did)
+                                or record["spec_type"] != did_to_spec_type.get(did)
+                            )) or (did not in merged and not shared_error):
+                            cache.pop(did, None)
                 return list(merged.values())
         except asyncio.TimeoutError as e:
             self.data_manager.update_state(last_login_error="拉取云端设备列表超时")
@@ -1846,6 +1852,85 @@ class MiHomeClient:
         snapshots.move_to_end(did)
         while len(snapshots) > MAX_STATUS_SNAPSHOTS:
             snapshots.popitem(last=False)
+        metrics = {key: value for key, value in values.items() if key in LOCAL_METRICS}
+        if not metrics:
+            return
+        history = getattr(self, "_observed_history", None)
+        if history is None:
+            history = self._observed_history = OrderedDict()
+        record = history.get(did)
+        if (record is None or record["api"] is not self.api
+                or record["model"] != model or record["spec_type"] != urn):
+            record = {"api": self.api, "model": model, "spec_type": urn, "points": []}
+            history[did] = record
+        now = int(time.time())
+        points = record["points"]
+        points[:] = [row for row in points if now - 30 * 86400 <= row["timestamp"] <= now]
+        # Coalesce repeated reads within one minute; do not synthesize data.
+        if points and now - points[-1]["timestamp"] < 60:
+            previous = points.pop()
+            metrics = {**previous["values"], **metrics}
+        points.append({"timestamp": now, "values": metrics})
+        del points[:-MAX_HISTORY_POINTS]
+        history.move_to_end(did)
+        while len(history) > 64:
+            history.popitem(last=False)
+
+    async def get_observed_history(self, did: str, days: int) -> Dict[str, Any]:
+        if type(days) is not int or days not in LOCAL_DAYS:
+            raise ValueError("本地历史时间范围无效")
+        self._check_idle()
+        self._check_api()
+        async with self._api_operation():
+            record = getattr(self, "_observed_history", {}).get(did)
+            state = self.data_manager.load_state()
+            if (record is None or record["api"] is not self.api
+                    or state.get("did_to_model", {}).get(did) != record["model"]
+                    or state.get("did_to_spec_type", {}).get(did) != record["spec_type"]):
+                return {"source": "observed", "points": [], "metrics": []}
+            end = int(time.time())
+            points = [{"timestamp": row["timestamp"], "values": dict(row["values"])}
+                      for row in record["points"] if end - days * 86400 <= row["timestamp"] <= end]
+            return {"source": "observed", "points": points,
+                    "metrics": sorted({key for row in points for key in row["values"]})}
+
+    async def get_cloud_energy_history(self, did: str, days: int) -> Dict[str, Any]:
+        if type(days) is not int or days not in CLOUD_DAYS:
+            raise ValueError("云端历史时间范围无效")
+        self._check_idle()
+        self._check_api()
+        async with self._api_operation():
+            device = await self._run_sync_call(
+                self._prepare_device_sync, did, warn_after=15.0, operation="准备云端统计",
+            )
+            if getattr(device, "model", "") != CLOUD_ENERGY_MODEL:
+                raise MiHomeControlError("statistics_unsupported")
+            spec = getattr(device, "_miot_spec_metadata", {})
+            matches = [
+                row for row in spec.get("properties", [])
+                if row.get("short_name") == "power-consumption"
+                and row.get("method") == CLOUD_ENERGY_METHOD
+                and "r" in row.get("rw", "")
+            ]
+            if len(matches) != 1:
+                raise MiHomeControlError("statistics_schema_mismatch")
+            end = int(time.time())
+            start = end - days * 86400
+            response = await self._run_sync_call(
+                self.api.get_statistics,
+                {"did": did, "key": "7.1", "data_type": "stat_month_v3",
+                 "limit": min(8, days // 30 + 2), "time_start": start, "time_end": end},
+                warn_after=15.0, operation="读取云端月度耗电统计",
+            )
+            try:
+                points = parse_cloud_statistics(response, start, end)
+            except ValueError as exc:
+                raise MiHomeControlError("statistics_response_invalid") from exc
+            # The documented upstream example doesn't establish the statistic
+            # unit or scaling. Preserve the cloud value, not a guessed kWh.
+            return {"source": "cloud", "metric": "power_consumption",
+                    "granularity": "month", "points": points,
+                    "unit": "", "notice": "云端统计原始值；统计单位及倍率尚需实机与米家 App 核对。"}
 
     async def get_status_snapshot(self, did: str) -> Optional[Dict[str, Any]]:
         """Admin-facing, in-memory last observation; never a live LLM result."""
@@ -2417,4 +2502,6 @@ class MiHomeClient:
                     )
             self._clear_prepared_device_cache()
             self._status_snapshots = OrderedDict()
+            self._observed_history = OrderedDict()
+            self._broadcast_cooldowns = {}
             self.api = None
