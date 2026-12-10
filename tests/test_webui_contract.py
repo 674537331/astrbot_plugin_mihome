@@ -235,6 +235,9 @@ class WebAPIBehaviorTests(unittest.TestCase):
                 ("devices/sync", "POST"),
                 ("devices/mappings", "POST"),
                 ("devices/status", "GET"),
+                ("devices/spec", "GET"),
+                ("devices/spec/refresh", "POST"),
+                ("devices/snapshot", "GET"),
                 ("devices/camera/stream", "POST"),
                 ("scenes", "GET"),
                 ("scenes/sync", "POST"),
@@ -277,6 +280,25 @@ class WebAPIBehaviorTests(unittest.TestCase):
             accepted = asyncio.run(handler())
         self.assertTrue(accepted["payload"]["ok"])
         plugin._render_readonly_status_by_alias.assert_awaited_once_with("客厅灯", for_webui=True)
+
+    def test_spec_and_snapshot_require_current_saved_alias(self):
+        api, plugin = self.build_api({"device_map": {"灯": "device-a"}})
+        plugin.client.get_device_capabilities = AsyncMock(return_value={"metadata": {"properties": []}})
+        plugin.client.get_status_snapshot = AsyncMock(return_value={
+            "is_snapshot": True, "captured_at": "2026-01-01T10:00:00+00:00", "states": {"on": "True"},
+        })
+        with patch.object(self.web.request, "query", {"alias": "灯", "did": "wrong"}):
+            denied = asyncio.run(self.web._safe_handler(api.get_device_spec)())
+        self.assertEqual(denied["status_code"], 409)
+        plugin.client.get_device_capabilities.assert_not_awaited()
+        with patch.object(self.web.request, "query", {"alias": "灯", "did": "device-a"}):
+            result = asyncio.run(api.get_device_spec())
+            snapshot = asyncio.run(api.get_device_snapshot())
+        self.assertTrue(result["payload"]["ok"])
+        self.assertTrue(snapshot["payload"]["is_snapshot"])
+        plugin.client.get_device_capabilities.assert_awaited_once_with(
+            "device-a", include_metadata=True, refresh=False,
+        )
 
     def test_diagnostics_can_exclude_cached_errors(self):
         api, _ = self.build_api()

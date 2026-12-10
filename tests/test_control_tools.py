@@ -1847,6 +1847,23 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("relative_humidity", result["readable_keys"])
         self.assertIn("unknown", result["readable_keys"])
 
+    def test_dynamic_metadata_and_safe_reads_are_bounded(self):
+        device = types.SimpleNamespace(_miot_spec_metadata={
+            "spec_type": "urn:miot-spec-v2:device:light:0000A001:example-light:1",
+            "properties": [
+                {"name": "temperature", "short_name": "temperature", "service": "environment",
+                 "type": "float", "rw": "r", "unit": "celsius", "range": [-10, 80, 1],
+                 "method": {"siid": 2, "piid": 1}},
+                {"name": "wifi-password", "short_name": "wifi-password", "service": "network",
+                 "type": "string", "rw": "r", "method": {"siid": 3, "piid": 1}},
+            ],
+            "actions": [{"name": "play-text", "method": {"siid": 4, "aiid": 1}, "in": [1], "out": []}],
+        })
+        self.assertEqual(client_module.MiHomeClient._dynamic_safe_read_keys(device), ["temperature"])
+        metadata = client_module.MiHomeClient._public_capability_metadata(device)
+        self.assertEqual(metadata["properties"][0]["unit"], "celsius")
+        self.assertEqual(metadata["actions"][0]["in"], [1])
+
     async def test_snapshot_is_scoped_and_never_contains_arbitrary_strings(self):
         client = object.__new__(client_module.MiHomeClient)
         client._login_status = client_module.LOGIN_IDLE

@@ -833,7 +833,7 @@ class MiHomeClient:
                 return None
         return spec
 
-    def _load_or_fetch_device_spec_v2(self, urn: str) -> Dict[str, Any]:
+    def _load_or_fetch_device_spec_v2(self, urn: str, *, force: bool = False) -> Dict[str, Any]:
         """Fetch only the cloud-provided full URN; retain legacy caches for rollback."""
         try:
             urn = validate_urn(urn)
@@ -845,7 +845,7 @@ class MiHomeClient:
         filename = miot_cache_filename(urn)
         cache_path = cache_dir / filename
         cached = self._read_spec_v2_cache(cache_path, urn)
-        if cached is not None:
+        if cached is not None and not force:
             return cached
         worker = Path(__file__).with_name("_spec_worker_v2.py")
         creation_flags = (
@@ -897,7 +897,7 @@ class MiHomeClient:
             )
         return rows
 
-    def _prepare_device_sync(self, did: str):
+    def _prepare_device_sync(self, did: str, *, refresh_spec: bool = False):
         # 业务请求前不能调用 login()；凭证失效时，上游 login() 可能进入
         # 120 秒扫码长轮询。这里只使用有界的设备列表请求和规格子进程。
         target_did = str(did).strip()
@@ -951,13 +951,15 @@ class MiHomeClient:
         # The cloud directory is the authority for specification identity.
         if raw_urn is None or raw_urn == "":
             raise MiHomeClientError("云端设备缺少规格 URN，请重新同步设备并报告型号")
-        spec = self._load_or_fetch_device_spec_v2(raw_urn)
+        spec = (self._load_or_fetch_device_spec_v2(raw_urn, force=True)
+                if refresh_spec else self._load_or_fetch_device_spec_v2(raw_urn))
 
         device = object.__new__(mijiaDevice)
         device.api = self.api
         device.did = str(did)
         device.model = model
         device.spec_type = spec.get("spec_type", "")
+        object.__setattr__(device, "_miot_spec_metadata", spec)
         device.name = (
             str(device_row.get("name", "")).strip()
             or str(spec.get("name", "")).strip()
@@ -1658,16 +1660,21 @@ class MiHomeClient:
         except Exception as e:
             self._handle_scene_exception(e, scene_name or scene_id)
 
-    async def get_device_capabilities(self, did: str) -> Dict[str, Any]:
+    async def get_device_capabilities(
+        self, did: str, *, include_metadata: bool = False, refresh: bool = False,
+    ) -> Dict[str, Any]:
         self._check_idle()
         self._check_api()
         try:
             async with self._api_operation():
+                if refresh:
+                    self._clear_prepared_device_cache()
                 device = await self._run_sync_call(
                     self._prepare_device_sync,
                     did,
                     warn_after=15.0,
                     operation="读取设备能力",
+                    **({"refresh_spec": True} if refresh else {}),
                 )
 
                 try:
@@ -1718,12 +1725,15 @@ class MiHomeClient:
                 readable.sort()
                 actions.sort()
 
-                return {
+                result = {
                     "all_props": all_props,
                     "writable": writable,
                     "readable": readable,
                     "actions": actions,
                 }
+                if include_metadata:
+                    result["metadata"] = self._public_capability_metadata(device)
+                return result
 
         except (asyncio.TimeoutError, RequestsTimeout):
             return {"__error__": "请求超时 (设备离线或深度休眠)"}
@@ -1749,6 +1759,55 @@ class MiHomeClient:
             return {"__error__": "云端响应结构异常，请稍后重试"}
         except Exception as e:
             return {"__error__": f"接口异常:{type(e).__name__}"}
+
+    @staticmethod
+    def _public_capability_metadata(device: Any) -> dict:
+        """Bounded public schema for the authenticated dashboard, not an LLM prompt."""
+        spec = getattr(device, "_miot_spec_metadata", {})
+        def bounded(value: Any, size: int = 160) -> str:
+            return str(value or "")[:size]
+        def scalar(value: Any) -> bool:
+            return type(value) in (bool, int, float) and (
+                type(value) is not float or math.isfinite(value)
+            )
+        properties = []
+        actions = []
+        for prop in spec.get("properties", [])[:150]:
+            values = prop.get("value-list") or []
+            properties.append({
+                "name": bounded(prop["name"]), "service": bounded(prop.get("service")),
+                "description": bounded(prop.get("description")),
+                "type": bounded(prop.get("type")), "access": bounded(prop.get("rw")),
+                "unit": bounded(prop.get("unit"), 32),
+                "range": [v for v in (prop.get("range") or [])[:3] if scalar(v)],
+                "enum": [{"value": v["value"], "label": bounded(v.get("desc_zh_cn") or v.get("description"), 80)}
+                         for v in values[:30] if scalar(v.get("value"))],
+                "siid": prop["method"]["siid"], "piid": prop["method"]["piid"],
+            })
+        for action in spec.get("actions", [])[:100]:
+            actions.append({
+                "name": bounded(action["name"]), "service": bounded(action.get("service")),
+                "description": bounded(action.get("description")),
+                "siid": action["method"]["siid"], "aiid": action["method"]["aiid"],
+                "in": list(action.get("in", []))[:16], "out": list(action.get("out", []))[:16],
+            })
+        return {"spec_type": bounded(spec.get("spec_type"), 512),
+                "properties": properties, "actions": actions,
+                "truncated": len(spec.get("properties", [])) > 150 or len(spec.get("actions", [])) > 100}
+
+    @classmethod
+    def _dynamic_safe_read_keys(cls, device: Any) -> list[str]:
+        spec = getattr(device, "_miot_spec_metadata", {})
+        keys = []
+        for prop in spec.get("properties", []):
+            short = str(prop.get("short_name", "")).replace("-", "_")
+            name = str(prop.get("name", "")).replace("-", "_")
+            if (cls._snapshot_key_safe(short) and prop.get("type") in ("bool", "uint", "int", "float")
+                    and "r" in prop.get("rw", "") and name not in keys):
+                keys.append(name)
+            if len(keys) >= 24:
+                break
+        return keys
 
     @staticmethod
     def _snapshot_key_safe(key: str) -> bool:
@@ -1811,6 +1870,7 @@ class MiHomeClient:
         readable_keys: Optional[List[str]] = None,
         *,
         raise_auth_errors: bool = False,
+        dynamic_safe: bool = False,
     ) -> Dict[str, Any]:
         self._check_idle()
         self._check_api()
@@ -1872,6 +1932,8 @@ class MiHomeClient:
                         seen_writable.add(norm_k)
                         result["writable"].append(norm_k)
 
+                if dynamic_safe:
+                    readable_keys = self._dynamic_safe_read_keys(device)
                 if readable_keys:
                     snapshot_values = {}
                     normalized_targets = list(
@@ -1932,6 +1994,13 @@ class MiHomeClient:
                                 not isinstance(item, dict)
                                 or item.get("code") != 0
                                 or item.get("value") is None
+                            ):
+                                result["readable_keys"].append(norm_k)
+                                continue
+
+                            if dynamic_safe and (
+                                type(item["value"]) not in (bool, int, float)
+                                or (type(item["value"]) is float and not math.isfinite(item["value"]))
                             ):
                                 result["readable_keys"].append(norm_k)
                                 continue

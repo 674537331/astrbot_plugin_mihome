@@ -463,6 +463,9 @@ class MiHomeWebAPI:
             self.get_readonly_device_status,
             "米家 WebUI：读取已配置设备状态",
         )
+        register("GET", "/devices/spec", self.get_device_spec, "米家 WebUI：公开设备规格")
+        register("POST", "/devices/spec/refresh", self.refresh_device_spec, "米家 WebUI：刷新设备规格")
+        register("GET", "/devices/snapshot", self.get_device_snapshot, "米家 WebUI：最后状态快照")
         register(
             "POST",
             "/devices/camera/stream",
@@ -1525,6 +1528,52 @@ class MiHomeWebAPI:
                 "read_only": True,
             }
         )
+
+    def _resolve_saved_target(self, data: Any) -> tuple[str, str]:
+        alias = data.get("alias")
+        did = data.get("did")
+        if not isinstance(alias, str) or not alias or alias != alias.strip():
+            raise WebAPIError("请提供已保存的精确设备别名。")
+        if not isinstance(did, str) or not _DID_PATTERN.fullmatch(did):
+            raise WebAPIError("设备标识无效，请刷新列表。")
+        device_map, _, errors = self._mapping_snapshot()
+        if errors:
+            raise WebAPIError("设备映射无效，请先修复。", 409)
+        if alias not in device_map:
+            raise WebAPIError("请先保存设备别名。", 404)
+        if device_map[alias] != did:
+            raise WebAPIError("设备别名已重新绑定，请刷新列表。", 409)
+        return alias, did
+
+    async def _device_spec_response(self, data: Any, *, refresh: bool):
+        self._ensure_operation_available()
+        async with self._operation_lock:
+            alias, did = self._resolve_saved_target(data)
+            result = await self._client.get_device_capabilities(
+                did, include_metadata=True, refresh=refresh,
+            )
+            if result.get("__error__"):
+                raise WebAPIError("读取设备规格失败：" + _redact_text(result["__error__"]), 502)
+        return _sensitive_json_response({
+            "ok": True, "alias": alias, "spec": result.get("metadata", {}),
+            "notice": "公开规格的可写性不代表已获得控制权限。",
+        })
+
+    async def get_device_spec(self):
+        return await self._device_spec_response(request.query, refresh=False)
+
+    async def refresh_device_spec(self):
+        data = await self._read_json_body()
+        return await self._device_spec_response(data, refresh=True)
+
+    async def get_device_snapshot(self):
+        self._ensure_operation_available()
+        async with self._operation_lock:
+            alias, did = self._resolve_saved_target(request.query)
+            snapshot = await self._client.get_status_snapshot(did)
+            if snapshot is None:
+                raise WebAPIError("本次运行没有该设备的有效历史快照。", 404)
+        return _sensitive_json_response({"ok": True, "alias": alias, **snapshot})
 
     async def set_camera_stream(self):
         data = await self._read_json_body()

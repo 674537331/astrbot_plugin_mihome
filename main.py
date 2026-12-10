@@ -413,7 +413,7 @@ class MiHomeControlPlugin(Star):
         return None, "not_found"
 
     async def _render_readonly_status_by_alias(
-        self, alias: str, *, for_webui: bool = False,
+        self, alias: str, *, for_webui: bool = False, allow_dynamic: bool = False,
     ) -> str:
         device_map = self._parse_device_map()
         category_map = self._parse_category_map()
@@ -437,31 +437,30 @@ class MiHomeControlPlugin(Star):
         effective_category = resolve_effective_category(model=model, category=configured_category)
         cloud_name = self._get_cloud_name_by_did(did, state)
 
-        if effective_category == CATEGORY_NONE:
-            if for_webui:
-                raise WebAPIError("请先为该设备配置有效类别。", 422)
+        dynamic = effective_category == CATEGORY_NONE and (for_webui or allow_dynamic)
+        if effective_category == CATEGORY_NONE and not dynamic:
             return (
-                f"设备别名“{alias}”尚未配置有效设备类别，当前不开放给只读 LLM Tool。\n"
-                f"请先在 device_category_map 中为该别名配置明确类别后再读取。"
+                f"设备别名“{alias}”尚未配置有效设备类别，当前不开放给普通只读 LLM Tool。\n"
+                "管理员可读取安全动态状态，或在米家管理中指定类别。"
             )
 
-        if not for_webui and effective_category not in READONLY_ALLOWED_CATEGORIES:
-            return (
-                f"设备别名“{alias}”所属类别为“{effective_category}”，当前不在只读 Tool 开放范围内。"
-            )
+        if not for_webui and not dynamic and effective_category not in READONLY_ALLOWED_CATEGORIES:
+            return f"设备别名“{alias}”所属类别为“{effective_category}”，当前不在只读 Tool 开放范围内。"
 
         readable_keys = get_device_detail_readable_keys(model=model, category=effective_category)
         display_map = get_device_display_map(model=model, category=effective_category)
         value_display_map = get_device_value_display_map(model=model, category=effective_category)
 
-        if not readable_keys:
-            if for_webui:
-                raise WebAPIError("当前设备没有可读取的状态模板。", 422)
-            return (
-                f"设备别名“{alias}”当前没有预定义的可读状态模板，暂不支持通过只读 Tool 查询。"
-            )
+        if not readable_keys and (for_webui or allow_dynamic):
+            dynamic = True
+        if not readable_keys and not dynamic:
+            return f"设备别名“{alias}”当前没有预定义的可读状态模板。"
 
-        if for_webui:
+        if dynamic:
+            props_data = await self.client.get_device_props(
+                did, raise_auth_errors=for_webui, dynamic_safe=True,
+            )
+        elif for_webui:
             props_data = await self.client.get_device_props(
                 did, readable_keys=readable_keys, raise_auth_errors=True,
             )
@@ -482,7 +481,7 @@ class MiHomeControlPlugin(Star):
         lines = [f"设备别名：{alias}"]
         if cloud_name and cloud_name != alias:
             lines.append(f"云端名称：{cloud_name}")
-        lines.append(f"设备类别：{effective_category}")
+        lines.append(f"设备类别：{effective_category}" + ("（安全动态读取）" if dynamic else ""))
         lines.append(f"读取时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
         if readables:
@@ -500,7 +499,7 @@ class MiHomeControlPlugin(Star):
         else:
             lines.append("当前状态：暂无可读取到的实时数据。")
 
-        filtered_missing = [k for k in readable_keys_missing if k in readable_keys]
+        filtered_missing = [k for k in readable_keys_missing if dynamic or k in readable_keys]
         if filtered_missing:
             translated_missing = [display_map.get(k, k) for k in filtered_missing]
             lines.append("")
@@ -1334,7 +1333,9 @@ class MiHomeControlPlugin(Star):
             return "米家设备只读 Tool 当前未启用。"
 
         try:
-            return await self._render_readonly_status_by_alias(device_alias)
+            return await self._render_readonly_status_by_alias(
+                device_alias, allow_dynamic=self._event_is_admin(event),
+            )
         except MiHomeAuthError:
             return "米家登录已失效，请先重新登录。"
         except MiHomeClientError as e:
