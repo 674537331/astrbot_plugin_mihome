@@ -113,6 +113,40 @@ async def exercise_runtime(scratch):
         assert [result async for result in plugin.mihome_broadcast(event)] == ["播报结果"]
         plugin._broadcast_by_alias.assert_awaited_with("客厅 音箱", message)
 
+    plugin.config = {"device_map": {"客厅空调": "air", "扫地机": "vacuum"}}
+    plugin.action_alias = {"开": True, "关": False}
+    plugin._get_model_by_did = lambda did: "viomi.aircondition.y71" if did == "air" else "xiaomi.vacuum.ov21cn"
+    confirmed = client_module.ControlOutcome.CONFIRMED
+    plugin.client = types.SimpleNamespace(
+        control_power=AsyncMock(return_value=confirmed),
+        set_property=AsyncMock(return_value=confirmed),
+        run_action=AsyncMock(return_value=confirmed),
+        get_device_capabilities=AsyncMock(
+            return_value={"actions": ["example-action", "execute-text-directive"]},
+        ),
+        get_login_status=AsyncMock(return_value={
+            "auth_exists": None, "credential_storage_error": "请检查目录权限",
+            "last_login_error": "历史登录异常", "last_shared_error": "",
+            "last_control_device": "", "last_control_status": "unknown",
+        }),
+    )
+    for message in ("/米家控制 客厅空调 开", "/米家控制 客厅空调 温度 26", "/米家控制 扫地机 开始清扫"):
+        event = types.SimpleNamespace(message_str=message, plain_result=str)
+        assert "云端确认" in [reply async for reply in plugin.control_mihome_device(event)][-1]
+    plugin.client.get_device_capabilities.assert_not_awaited()
+    plugin.client.control_power.assert_awaited_once_with("air", True, "客厅空调")
+    plugin.client.set_property.assert_awaited_once_with("air", "target_temperature", 26, "客厅空调")
+    assert plugin.client.run_action.await_count == 1
+    event = types.SimpleNamespace(message_str="/米家控制 扫地机 example-action", plain_result=str)
+    assert "云端确认" in [reply async for reply in plugin.control_mihome_device(event)][-1]
+    plugin.client.get_device_capabilities.assert_awaited_once_with("vacuum", include_action_aliases=True)
+    plugin.client.run_action.assert_awaited_with("vacuum", "example-action", "扫地机")
+    event.message_str = "/米家控制 扫地机 execute-text-directive"
+    assert "不支持" in [reply async for reply in plugin.control_mihome_device(event)][-1]
+    assert plugin.client.run_action.await_count == 2
+    report = [reply async for reply in plugin.mihome_status(event)][-1]
+    assert "无法确认" in report and "请检查目录权限" in report and "历史登录异常" not in report
+
     devices = []
     for did, model, fixture in (
         ("101", "cuco.plug.v3", "cuco-plug-v3.json"),
@@ -127,12 +161,15 @@ async def exercise_runtime(scratch):
     client.api.get_devices_list = lambda: devices
     requests = []
     property_reply = {"did": 101, "value": True}
+    batch_reply = None
 
     def cloud_request(uri, payload):
         requests.append((uri, payload))
         if uri == "/miotspec/prop/set":
             return [{**payload["params"][0], "code": 1}]
         if uri == "/miotspec/prop/get":
+            if batch_reply is not None:
+                return batch_reply
             return [{**item, "code": 0, **property_reply} for item in payload["params"]]
         if uri == "/miotspec/action":
             return {**payload["params"], "code": 0}
@@ -156,6 +193,30 @@ async def exercise_runtime(scratch):
     assert await client.verify_property_state("101", "on", True, expected_model="cuco.plug.v3") == "different"
     property_reply["value"] = None
     assert await client.verify_property_state("101", "on", True, expected_model="cuco.plug.v3") == "unavailable"
+
+    batch_reply = [
+        {"did": 101, "siid": 13, "piid": 1, "code": 0, "value": True},
+        {"did": "101", "siid": 2, "piid": 1, "code": 0, "value": True},
+    ]
+    wanted = [("on", True), ("indicator_light_on", False)]
+    plans = await client.preflight_properties(
+        "101", [{"property": prop, "value": value} for prop, value in wanted],
+        expected_model="cuco.plug.v3",
+    )
+    targets = [(prop, value, plan) for (prop, value), plan in zip(wanted, plans)]
+    before = len(requests)
+    assert await client.verify_property_states(
+        "101", targets, expected_model="cuco.plug.v3", authorization_guard=lambda: False,
+    ) == ["unavailable", "unavailable"]
+    assert len(requests) == before
+    assert await client.verify_property_states(
+        "101", targets, expected_model="cuco.plug.v3",
+    ) == ["matched", "different"]
+    assert len(requests) == before + 1
+    assert requests[-1] == ("/miotspec/prop/get", {"datasource": 1, "params": [
+        {"did": "101", "siid": 2, "piid": 1}, {"did": "101", "siid": 13, "piid": 1},
+    ]})
+    batch_reply = None
 
     capabilities = await client.get_device_capabilities("101")
     assert "on_2" in capabilities["writable"] and "switch_on" not in capabilities["all_props"]

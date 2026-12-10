@@ -211,6 +211,34 @@ test("secondary aliases participate in search, mapped filters and bulk suggestio
   assert.equal(find("#device-list [data-did]"), null);
 });
 
+test("device search batches re-renders and bulk alias suggestions use the latest query", async (t) => {
+  const { find, window } = await openPage(t);
+  const search = find("#device-search");
+  const list = find("#device-list");
+  let renders = 0;
+  const observer = new window.MutationObserver((mutations) => { renders += mutations.length; });
+  observer.observe(list, { childList: true });
+  const type = (value) => {
+    search.value = value;
+    search.dispatchEvent(new window.Event("input"));
+  };
+  type("未");
+  type("未绑");
+  type("未绑定温度计");
+  assert.equal(list.children.length, 4);
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  assert.equal(renders, 1);
+  assert.equal(list.children.length, 1);
+
+  type("不存在的设备");
+  find("#suggest-mappings").click();
+  assert.equal(list.children.length, 0);
+  type("未绑定温度计");
+  find("#suggest-mappings").click();
+  assert.equal(find('[data-device-alias="one"]').value, "未绑定温度计");
+  observer.disconnect();
+});
+
 const speaker = {
   did: "speaker", name: "测试音箱", speaker_broadcast_supported: true,
   mappings: [{ alias: "原别名", category: "音箱类别" }],

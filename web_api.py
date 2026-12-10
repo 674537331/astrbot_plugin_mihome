@@ -1924,10 +1924,14 @@ class MiHomeWebAPI:
     # 诊断
     # ------------------------------------------------------------------
 
-    def _diagnostic_checks(self, login: dict[str, Any]) -> list[dict[str, str]]:
+    def _diagnostic_checks(
+        self, login: dict[str, Any], state: dict[str, Any] | None = None,
+    ) -> list[dict[str, str]]:
+        if state is None:
+            state = self._data_manager.load_state()
         device_map, category_map, mapping_errors = self._mapping_snapshot()
-        rows = self._cached_device_rows()
-        scenes = self._sanitized_scenes()
+        rows = self._cached_device_rows(state)
+        scenes = self._sanitized_scenes(state)
         checks: list[dict[str, str]] = []
 
         def add(code: str, level: str, title: str, message: str) -> None:
@@ -2161,8 +2165,9 @@ class MiHomeWebAPI:
         return checks
 
     async def get_diagnostics(self, *, include_cached_errors: bool = True):
-        login = await self._client.get_login_status()
-        checks = self._diagnostic_checks(login)
+        state = self._data_manager.load_state()
+        login = await self._client.get_login_status(state)
+        checks = self._diagnostic_checks(login, state)
         if not include_cached_errors:
             checks = [check for check in checks if check["code"] != "recent_errors"]
         return json_response(

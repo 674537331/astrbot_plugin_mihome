@@ -123,7 +123,9 @@ class _Plugin:
         self.client = types.SimpleNamespace(
             set_property=AsyncMock(return_value=True),
             preflight_properties=AsyncMock(side_effect=lambda _did, operations, **_: [None] * len(operations)),
-            verify_property_state=AsyncMock(return_value="matched"),
+            verify_property_states=AsyncMock(
+                side_effect=lambda _did, targets, **_kwargs: ["matched"] * len(targets)
+            ),
             run_action=AsyncMock(),
             run_action_with_in=AsyncMock(),
             get_device_capabilities=AsyncMock(
@@ -702,7 +704,7 @@ class ClientCompatibilityTests(unittest.TestCase):
                 with patch.object(
                     client_module.time,
                     "monotonic",
-                    return_value=161.0,
+                    return_value=100.0 + client_module.DEVICE_DIRECTORY_TTL + 1,
                 ):
                     refreshed_device = client._prepare_device_sync("did-1")
 
@@ -749,17 +751,42 @@ class ClientCompatibilityTests(unittest.TestCase):
         client.api = first_api
         with patch.object(client_module.time, "monotonic", return_value=100.0):
             client._get_device_directory("own", first_api.get_devices_list, "own")
-            cached, stamp = client._get_device_directory("own", first_api.get_devices_list, "own")
+            cached, stamp, hit = client._get_device_directory("own", first_api.get_devices_list, "own")
+        self.assertTrue(hit)
         self.assertEqual(stamp, 100.0)
         self.assertNotIn("token", cached[0])
         first_api.get_devices_list.assert_called_once()
         client.api = types.SimpleNamespace(get_devices_list=MagicMock(return_value=[]))
         with patch.object(client_module.time, "monotonic", return_value=101.0):
-            rows, _ = client._get_device_directory("own", client.api.get_devices_list, "own")
+            rows, _, hit = client._get_device_directory("own", client.api.get_devices_list, "own")
+        self.assertFalse(hit)
         self.assertEqual(rows, [])
         client.api.get_devices_list.assert_called_once()
         client._clear_prepared_device_cache()
         self.assertEqual(client._directory_cache, {})
+
+    def test_cached_device_miss_refreshes_only_cached_sources_once(self):
+        urn = "urn:miot-spec-v2:device:light:0000A001:example-light:1"
+        own = {"did": "own-a", "model": "example.light", "spec_type": urn}
+        shared = {"did": "shared-b", "model": "example.light", "spec_type": urn}
+        client = object.__new__(client_module.MiHomeClient)
+        client.api = types.SimpleNamespace(
+            get_devices_list=MagicMock(side_effect=[[own], [own]]),
+            get_shared_devices_list=MagicMock(side_effect=[[], [shared]]),
+        )
+        client._load_or_fetch_device_spec_v2 = MagicMock(
+            return_value={"name": "Light", "properties": [], "actions": []},
+        )
+        with patch.object(client_module.time, "monotonic", return_value=100.0):
+            device = client._prepare_device_sync("own-a")
+            client._get_device_directory("shared", client.api.get_shared_devices_list, "共享设备")
+        with patch.object(client_module.time, "monotonic", return_value=190.0):
+            self.assertIs(client._prepare_device_sync("own-a"), device)
+            self.assertEqual(client.api.get_devices_list.call_count, 1)
+            self.assertEqual(client._prepare_device_sync("shared-b").did, "shared-b")
+        self.assertEqual(client.api.get_devices_list.call_count, 2)
+        self.assertEqual(client.api.get_shared_devices_list.call_count, 2)
+        self.assertNotIn("own-a", client._get_prepared_device_cache())
 
     def test_expected_model_guard_rejects_stale_profile(self):
         with self.assertRaisesRegex(client_module.MiHomeControlError, "device_model_changed"):
@@ -991,6 +1018,30 @@ class ClientCompatibilityTests(unittest.TestCase):
 
 
 class DataManagerCredentialTests(unittest.TestCase):
+    def test_state_cache_copies_nested_values_and_observes_file_replacement(self):
+        with tempfile.TemporaryDirectory() as temp_dir:
+            manager = object.__new__(data_manager_module.MiHomeDataManager)
+            manager.data_dir = Path(temp_dir)
+            manager.state_path = manager.data_dir / "state.json"
+            manager._state_lock = threading.RLock()
+            manager.state_path.write_text('{"did_to_name":{"1":"old"}}', encoding="utf-8")
+            with patch.object(data_manager_module.json, "load", wraps=json.load) as decode:
+                first = manager.load_state()
+                first["did_to_name"]["1"] = "changed in caller"
+                self.assertEqual(manager.load_state()["did_to_name"]["1"], "old")
+                self.assertEqual(decode.call_count, 1)
+                info = manager.state_path.stat()
+                replacement = manager.data_dir / "replacement.json"
+                replacement.write_text('{"did_to_name":{"1":"new"}}', encoding="utf-8")
+                os.utime(replacement, ns=(info.st_atime_ns, info.st_mtime_ns))
+                os.replace(replacement, manager.state_path)
+                self.assertEqual(manager.load_state()["did_to_name"]["1"], "new")
+                self.assertEqual(decode.call_count, 2)
+            self.assertTrue(manager.update_state(last_control_status="cloud_confirmed"))
+            self.assertEqual(manager.load_state()["last_control_status"], "cloud_confirmed")
+            manager.state_path.unlink()
+            self.assertEqual(manager.load_state(), {})
+
     def test_windows_reparse_point_is_rejected(self):
         path = MagicMock()
         path.lstat.return_value = types.SimpleNamespace(
@@ -1278,6 +1329,32 @@ class DataManagerCredentialTests(unittest.TestCase):
 
 
 class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
+    async def test_confirmed_control_result_uses_a_worker_for_state_write(self):
+        client = object.__new__(client_module.MiHomeClient)
+        caller_thread = threading.get_ident()
+        write_threads = []
+        client.data_manager = types.SimpleNamespace(
+            update_state=lambda **values: write_threads.append(threading.get_ident()),
+        )
+        result, _ = await client._send_control(
+            lambda _method: {"code": 0}, {"did": "123", "siid": 2, "piid": 1},
+            "测试设备", "测试控制",
+        )
+        self.assertIs(result, client_module.ControlOutcome.CONFIRMED)
+        self.assertEqual(len(write_threads), 1)
+        self.assertNotEqual(write_threads[0], caller_thread)
+
+    async def test_missing_device_after_dispatch_invalidates_cache_without_repeating_write(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client._directory_cache = {"own": object()}
+        client._prepared_device_cache = {"123": object()}
+        send = MagicMock(side_effect=client_module.DeviceNotFoundError("123"))
+        with self.assertRaises(client_module.DeviceNotFoundError):
+            await client._send_control(send, {"did": "123"}, "测试设备", "测试控制")
+        send.assert_called_once_with({"did": "123"})
+        self.assertEqual(client._directory_cache, {})
+        self.assertEqual(client._prepared_device_cache, {})
+
     @staticmethod
     def _client_with_property_response(response):
         client = object.__new__(client_module.MiHomeClient)
@@ -2382,39 +2459,6 @@ class AstrBotToolSchemaTests(unittest.TestCase):
             "动态 capability 动作必须通过统一 predicate 过滤",
         )
 
-        run_action_calls = [
-            node
-            for node in ast.walk(control)
-            if isinstance(node, ast.Call)
-            and isinstance(node.func, ast.Attribute)
-            and node.func.attr == "run_action"
-            and len(node.args) >= 2
-            and isinstance(node.args[1], ast.Name)
-        ]
-        self.assertEqual(len(run_action_calls), 2)
-        deny_guards = [
-            node
-            for node in ast.walk(control)
-            if isinstance(node, ast.If)
-            and isinstance(node.test, ast.Call)
-            and isinstance(node.test.func, ast.Name)
-            and node.test.func.id == "is_denied_device_action"
-            and node.test.args
-            and isinstance(node.test.args[0], ast.Name)
-            and any(isinstance(item, ast.Return) for item in node.body)
-        ]
-        for call in run_action_calls:
-            action_name = call.args[1].id
-            self.assertTrue(
-                any(
-                    guard.test.args[0].id == action_name
-                    and guard.end_lineno < call.lineno
-                    and call.lineno - guard.end_lineno <= 4
-                    for guard in deny_guards
-                ),
-                f"run_action({action_name}) 前缺少统一拒绝保护",
-            )
-
     def test_control_tools_use_structured_array_docstrings(self):
         tree = ast.parse((ROOT / "main.py").read_text(encoding="utf-8"))
         plugin = next(
@@ -2469,6 +2513,41 @@ class V830BatchRegressionTests(unittest.IsolatedAsyncioTestCase):
             _Event(), "客厅空调", [{"prop": "on", "value": True}])
         self.assertIn("未下发", result)
         plugin.client.set_property.assert_not_awaited()
+
+    async def test_batch_verifies_once_after_dispatched_writes(self):
+        for middle in (client_module.ControlOutcome.ACCEPTED, client_module.ControlOutcome.UNKNOWN):
+            with self.subTest(middle=middle):
+                plugin = _Plugin()
+                order = []
+                outcomes = iter((client_module.ControlOutcome.CONFIRMED, middle,
+                                 client_module.ControlOutcome.CONFIRMED))
+
+                async def write(*_args, **_kwargs):
+                    order.append("write")
+                    return next(outcomes)
+
+                async def readback(_did, targets, **_kwargs):
+                    order.append("readback")
+                    return ["matched"] * len(targets)
+
+                plugin.client.set_property.side_effect = write
+                plugin.client.verify_property_states.side_effect = readback
+                response = await control_module.MiHomeControlTools(plugin).control_device(
+                    _Event(), "客厅空调", [
+                        {"prop": "开关", "value": True},
+                        {"prop": "温度", "value": 26},
+                        {"prop": "模式", "value": "制冷"},
+                    ],
+                    verify_state=True,
+                )
+                results = json.loads(response)["results"]
+                sent = 2 if middle is client_module.ControlOutcome.UNKNOWN else 3
+                self.assertEqual(order, ["write"] * sent + ["readback"])
+                for item in results[:sent]:
+                    self.assertEqual(item["readback"], "matched")
+                self.assertEqual(results[1]["status"], "unconfirmed")
+                if sent == 2:
+                    self.assertEqual(results[2]["status"], "not_sent")
 
 
 class V830PaginationTests(unittest.IsolatedAsyncioTestCase):

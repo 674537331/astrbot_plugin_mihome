@@ -1061,11 +1061,12 @@ function createDeviceItem(device, duplicateAliases) {
   return item;
 }
 
-function renderDevices() {
+let deviceSearchTimer;
+
+function filteredDevices() {
   const query = text($("#device-search").value).trim().toLowerCase();
   const filter = $("#device-filter").value;
-  const duplicateAliases = getDuplicateAliases();
-  const filtered = state.devices.filter((device) => {
+  return state.devices.filter((device) => {
     const aliases = deviceAliases(device);
     const matchesQuery = !query || [
       device.cloudName,
@@ -1084,7 +1085,12 @@ function renderDevices() {
       || (filter === "unknown" && device.online === null);
     return matchesQuery && matchesFilter;
   });
+}
 
+function renderDevices() {
+  window.clearTimeout(deviceSearchTimer);
+  const filtered = filteredDevices();
+  const duplicateAliases = getDuplicateAliases();
   const list = $("#device-list");
   list.replaceChildren(...filtered.map((device) => createDeviceItem(device, duplicateAliases)));
   $("#device-empty").hidden = filtered.length > 0;
@@ -1404,7 +1410,7 @@ async function recognizeCategories(overwrite) {
 
 function suggestMappings() {
   if (state.mappingSaving || state.toolSaving || state.deviceLoading || state.toolLoading) return;
-  const visibleDids = new Set($$("#device-list [data-did]").map((node) => node.dataset.did));
+  const visibleDids = new Set(filteredDevices().map((device) => device.did));
   const used = new Set(state.devices.flatMap(deviceAliases));
   // Skip duplicate names rather than selecting an arbitrary device.
   const unmapped = state.devices.filter((device) => !deviceAliases(device).length && !device.missingFromCloud);
@@ -2407,7 +2413,10 @@ function bindEvents() {
   $("#recognize-remaining-categories").addEventListener("click", () => recognizeCategories(false));
   $("#save-tools").addEventListener("click", saveTools);
   $("#run-diagnostics").addEventListener("click", runDiagnostics);
-  $("#device-search").addEventListener("input", renderDevices);
+  $("#device-search").addEventListener("input", () => {
+    window.clearTimeout(deviceSearchTimer);
+    deviceSearchTimer = window.setTimeout(renderDevices, 150);
+  });
   $("#device-filter").addEventListener("change", renderDevices);
   $("#tool-readonly").addEventListener("change", readToolsFromForm);
   $("#tool-scenes").addEventListener("change", readToolsFromForm);

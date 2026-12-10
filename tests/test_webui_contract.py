@@ -407,11 +407,13 @@ class WebAPIBehaviorTests(unittest.TestCase):
         plugin.client.get_observed_history.assert_awaited_once_with("device-a", 1)
 
     def test_diagnostics_can_exclude_cached_errors(self):
-        api, _ = self.build_api()
+        api, plugin = self.build_api()
         original = asyncio.run(api.get_diagnostics())
+        self.assertEqual(plugin.data_manager.load_count, 1)
         self.assertIn("recent_errors", {check["code"] for check in original["payload"]["checks"]})
         self.set_request_payload({"include_cached_errors": False})
         response = asyncio.run(api.run_diagnostics())
+        self.assertEqual(plugin.data_manager.load_count, 2)
         codes = {check["code"] for check in response["payload"]["checks"]}
         self.assertNotIn("recent_errors", codes)
 

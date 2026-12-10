@@ -6,6 +6,7 @@ import stat
 import tempfile
 import threading
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Dict, Any
 
@@ -32,6 +33,7 @@ class MiHomeDataManager:
         self.state_path = self.data_dir / "state.json"
         self._state_lock = threading.RLock()
         self._state_corrupt = False
+        self._state_cache: tuple[tuple[int, ...], Dict[str, Any]] | None = None
         self.auth_storage_is_secure()
 
     @staticmethod
@@ -123,24 +125,37 @@ class MiHomeDataManager:
             self.state_path,
         )
 
+    @staticmethod
+    def _state_signature(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
     def load_state(self) -> Dict[str, Any]:
         with self._state_lock:
             try:
                 if self._state_storage_is_linked():
                     logger.error("[MiHome] 状态文件不能是链接或重解析点")
+                    self._state_cache = None
                     self._state_corrupt = False
                     return {}
-                if not self.state_path.exists():
-                    self._state_corrupt = False
-                    return {}
+                signature = self._state_signature(self.state_path.stat())
+                cached = getattr(self, "_state_cache", None)
+                if cached is not None and cached[0] == signature:
+                    return deepcopy(cached[1])
                 with self.state_path.open("r", encoding="utf-8") as f:
+                    signature = self._state_signature(os.fstat(f.fileno()))
                     state = json.load(f)
                 if not isinstance(state, dict):
                     raise ValueError("状态文件根节点必须是对象")
                 self._state_corrupt = False
+                self._state_cache = (signature, deepcopy(state))
                 return state
+            except FileNotFoundError:
+                self._state_cache = None
+                self._state_corrupt = False
+                return {}
             except Exception as e:
                 logger.debug(f"[MiHome] 状态文件读取忽略: {type(e).__name__}")
+                self._state_cache = None
                 self._state_corrupt = True
                 return {}
 
@@ -288,6 +303,7 @@ class MiHomeDataManager:
                     raise PermissionError("临时状态文件权限加固失败")
                 os.replace(temp_path, self.state_path)
                 temp_path = None
+                self._state_cache = None
                 self._state_corrupt = False
                 if not self._harden_path(self.state_path, 0o600, "状态文件"):
                     return False

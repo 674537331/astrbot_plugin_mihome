@@ -40,6 +40,7 @@ from .mihome_client import (
     MiHomeAuthError,
     MiHomeClientError,
     MiHomeControlError,
+    MiHomeCredentialStorageError,
     MiHomeSpecError,
 )
 
@@ -557,7 +558,7 @@ class MiHomeControlTools:
     def _format_client_error(error: Exception) -> str:
         if isinstance(error, MiHomeAuthError):
             return "米家登录已失效，请管理员重新登录。"
-        if isinstance(error, MiHomeSpecError):
+        if isinstance(error, (MiHomeSpecError, MiHomeCredentialStorageError)):
             return str(error)
         if isinstance(error, ValueError):
             return "属性值或输入格式与当前设备规格不匹配。"
@@ -675,6 +676,7 @@ class MiHomeControlTools:
             except Exception as exc:
                 return "批次预校验失败，未下发任何控制。" + self._format_client_error(exc)
             results = []
+            pending_readbacks = []
             def authorized() -> bool:
                 return self._authorization_unchanged(event, device)
 
@@ -695,15 +697,9 @@ class MiHomeControlTools:
                     result = {"property": item["display_name"],
                               "status": "success" if outcome else "unconfirmed",
                               "cloud_status": str(outcome)}
-                    if verify_state and authorized():
-                        try:
-                            result["readback"] = await self.plugin.client.verify_property_state(
-                                device["did"], item["property"], item["value"],
-                                expected_model=device["model"], prepared=plan, authorization_guard=authorized,
-                            )
-                        except Exception:
-                            result["readback"] = "unavailable"
                     results.append(result)
+                    if verify_state:
+                        pending_readbacks.append((result, (item["property"], item["value"], plan)))
                     if outcome is ControlOutcome.UNKNOWN:
                         stop_reason = "上一条控制结果未知，请先核对设备状态。"
                 except Exception as exc:
@@ -712,7 +708,7 @@ class MiHomeControlTools:
                     results.append({"property": item["display_name"],
                                     "status": "unconfirmed" if unknown else "failed", "reason": reason,
                                     **({"cloud_status": ControlOutcome.UNKNOWN} if unknown else {})})
-                    if unknown or isinstance(exc, MiHomeAuthError) or (
+                    if unknown or isinstance(exc, (MiHomeAuthError, MiHomeCredentialStorageError)) or (
                         isinstance(exc, MiHomeControlError) and str(exc) in {
                             "control_permission_changed", "control_target_changed", "device_model_changed",
                         }
@@ -722,6 +718,18 @@ class MiHomeControlTools:
                     results.extend({"property": pending["display_name"], "status": "not_sent",
                                     "reason": stop_reason} for pending in translated[index + 1:])
                     break
+            if pending_readbacks and authorized():
+                try:
+                    readbacks = await self.plugin.client.verify_property_states(
+                        device["did"], [target for _, target in pending_readbacks],
+                        expected_model=device["model"], authorization_guard=authorized,
+                    )
+                    if len(readbacks) != len(pending_readbacks):
+                        raise ValueError("incomplete property readback")
+                except Exception:
+                    readbacks = ["unavailable"] * len(pending_readbacks)
+                for (result, _), readback in zip(pending_readbacks, readbacks):
+                    result["readback"] = readback
             self._last_execution_at[device["did"]] = time.monotonic()
 
         success_count = sum(

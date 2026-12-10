@@ -99,9 +99,8 @@ SPEC_DISK_BYTES = 64 * 1024 * 1024
 SPEC_DISK_ENTRIES = 128
 SPEC_RETRY_DELAY = 15.0
 SPEC_CACHE_ACCESS_ERROR = "设备规格缓存路径无法访问，请检查插件数据目录权限"
-PREPARED_DEVICE_CACHE_TTL = 60.0
 PREPARED_DEVICE_CACHE_MAX_SIZE = 64
-DEVICE_DIRECTORY_TTL = 60.0
+DEVICE_DIRECTORY_TTL = 300.0
 MAX_CACHED_DIRECTORY_ROWS = 2048
 MAX_DIRECTORY_ROWS = 8192
 STATUS_SNAPSHOT_TTL = 24 * 3600
@@ -251,16 +250,42 @@ class MiHomeClient:
         cache[key] = (now, self.api, rows)
         return now
 
-    def _get_device_directory(self, key: str, getter, label: str) -> tuple[list, float]:
+    def _get_device_directory(self, key: str, getter, label: str) -> tuple[list, float, bool]:
         cache = getattr(self, "_directory_cache", {})
         entry = cache.get(key)
         if entry is not None:
             stamp, api, rows = entry
             if api is self.api and 0 <= time.monotonic() - stamp < DEVICE_DIRECTORY_TTL:
-                return rows, stamp
+                return rows, stamp, True
             cache.pop(key, None)
         rows = self._read_device_directory(getter, label)
-        return rows, self._remember_device_directory(key, rows)
+        return rows, self._remember_device_directory(key, rows), False
+
+    def _find_device_row(self, did: str) -> tuple[dict, float]:
+        sources = [("own", self.api.get_devices_list, "自有设备列表")]
+        get_shared = getattr(self.api, "get_shared_devices_list", None)
+        if callable(get_shared):
+            sources.append(("shared", get_shared, "共享设备列表"))
+
+        # Refresh only directories that produced a cached miss, once, before dispatch.
+        for _ in range(2):
+            cached_misses = []
+            for key, getter, label in sources:
+                rows, stamp, cached = self._get_device_directory(key, getter, label)
+                matches = [row for row in rows if row["did"] == did]
+                if len(matches) > 1:
+                    raise MiHomeDeviceDirectoryError("设备 DID 重复，无法可靠识别目标")
+                if matches:
+                    return matches[0], stamp
+                if cached:
+                    cached_misses.append((key, getter, label))
+            if not cached_misses:
+                break
+            self._get_prepared_device_cache().clear()
+            for key, _, _ in cached_misses:
+                self._directory_cache.pop(key, None)
+            sources = cached_misses
+        raise DeviceNotFoundError(did)
 
     def _get_prepared_device_cache(self) -> OrderedDict:
         cache = getattr(self, "_prepared_device_cache", None)
@@ -652,17 +677,26 @@ class MiHomeClient:
             last_control_error=error, last_control_device=device_name, last_control_status=str(outcome),
         )
 
+    async def _persist_control_result(self, device_name: str, outcome: str) -> None:
+        await self._run_sync_call(
+            self._record_control, device_name, outcome,
+            warn_after=5.0, operation="保存米家控制状态",
+        )
+
     async def _send_control(self, handler, method: dict, device_name: str, operation: str) -> tuple[ControlOutcome, Any]:
         try:
             response = await self._run_sync_call(handler, method, warn_after=15.0, operation=operation)
+        except DeviceNotFoundError:
+            self._clear_prepared_device_cache()
+            raise
         except asyncio.CancelledError:
-            self._record_control(device_name, ControlOutcome.UNKNOWN)
+            await self._persist_control_result(device_name, ControlOutcome.UNKNOWN)
             raise
         except (asyncio.TimeoutError, RequestException, ValueError, TypeError, KeyError, AttributeError) as exc:
-            self._record_control(device_name, ControlOutcome.UNKNOWN)
+            await self._persist_control_result(device_name, ControlOutcome.UNKNOWN)
             raise MiHomeControlError("operation_outcome_unknown") from exc
         outcome = self._control_outcome(response, method)
-        self._record_control(device_name, outcome)
+        await self._persist_control_result(device_name, outcome)
         return outcome, response
 
     @staticmethod
@@ -1068,44 +1102,13 @@ class MiHomeClient:
             cached_at, cached_api, cached_device = cached
             if (
                 cached_api is self.api
-                and time.monotonic() - cached_at
-                < PREPARED_DEVICE_CACHE_TTL
+                and 0 <= time.monotonic() - cached_at < DEVICE_DIRECTORY_TTL
             ):
                 cache.move_to_end(target_did)
                 return cached_device
             cache.pop(target_did, None)
 
-        devices, directory_stamp = self._get_device_directory(
-            "own", self.api.get_devices_list, "自有设备列表",
-        )
-        matches = [
-            item
-            for item in devices
-            if isinstance(item, dict)
-            and str(item.get("did", "")).strip() == target_did
-        ]
-        if not matches:
-            get_shared_devices = getattr(
-                self.api,
-                "get_shared_devices_list",
-                None,
-            )
-            if callable(get_shared_devices):
-                shared_devices, directory_stamp = self._get_device_directory(
-                    "shared", get_shared_devices, "共享设备列表",
-                )
-                matches = [
-                    item
-                    for item in shared_devices
-                    if isinstance(item, dict)
-                    and str(item.get("did", "")).strip() == target_did
-                ]
-        if not matches:
-            raise DeviceNotFoundError(did)
-
-        if len(matches) != 1:
-            raise MiHomeDeviceDirectoryError("设备 DID 重复，无法可靠识别目标")
-        device_row = matches[0]
+        device_row, directory_stamp = self._find_device_row(target_did)
         model = str(device_row.get("model", "")).strip()
         raw_urn = device_row.get("spec_type")
         # Never guess a missing URN or use a model-only cache for a write.
@@ -1775,14 +1778,16 @@ class MiHomeClient:
                         operation="执行场景",
                     )
                 except (asyncio.CancelledError, asyncio.TimeoutError, RequestException, json.JSONDecodeError) as exc:
-                    self._record_control(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
+                    await self._persist_control_result(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
                     if isinstance(exc, asyncio.CancelledError):
                         raise
                     raise MiHomeSceneError("scene_unconfirmed") from exc
                 if result is not True:
-                    self._record_control(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
+                    await self._persist_control_result(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
                     raise MiHomeSceneError("scene_unconfirmed")
-                self.data_manager.update_state(
+                await self._run_sync_call(
+                    self.data_manager.update_state,
+                    warn_after=5.0, operation="保存米家场景状态",
                     last_scene_error="",
                     last_scene_name=scene_name or scene_id,
                     last_control_error="",
@@ -2338,35 +2343,55 @@ class MiHomeClient:
 
     async def verify_property_state(self, did: str, prop: str, value: Any, *, expected_model: str,
                                     prepared: PreparedProperty | None = None, authorization_guard=None) -> str:
-        """Single optional readback; never retry a write or disclose the observed value."""
+        results = await self.verify_property_states(
+            did, [(prop, value, prepared)], expected_model=expected_model,
+            authorization_guard=authorization_guard,
+        )
+        return results[0]
+
+    async def verify_property_states(
+        self, did: str, properties: list[tuple[str, Any, PreparedProperty | None]],
+        *, expected_model: str, authorization_guard=None,
+    ) -> list[str]:
+        """Read the final state of a batch without retrying writes or disclosing values."""
+        results = ["unavailable"] * len(properties)
         self._check_idle()
         self._check_api()
         async with self._api_operation():
+            if authorization_guard is not None and not authorization_guard():
+                return results
             device = await self._run_sync_call(self._prepare_device_sync, did,
                                                warn_after=15.0, operation="准备状态复核")
             self._check_expected_device(device, expected_model)
-            method = self._verified_property_method(device, did, prop, value, prepared)
+            checks = []
+            for index, (prop, value, prepared) in enumerate(properties):
+                method = self._verified_property_method(device, did, prop, value, prepared)
+                readable, _ = self._parse_rw_field(getattr(device.prop_list[prop], "rw", None))
+                if readable:
+                    expected = method.pop("value")
+                    checks.append((index, method, expected))
+            if not checks or (authorization_guard is not None and not authorization_guard()):
+                return results
+            response = await self._run_sync_call(
+                self.api.get_devices_prop, [method for _, method, _ in checks],
+                warn_after=15.0, operation="复核属性状态",
+            )
             if authorization_guard is not None and not authorization_guard():
-                return "unavailable"
-            info = device.prop_list[prop]
-            readable, _ = self._parse_rw_field(getattr(info, "rw", None))
-            if not readable:
-                return "unavailable"
-            expected = method.pop("value")
-            response = await self._run_sync_call(self.api.get_devices_prop, [method],
-                                               warn_after=15.0, operation="复核属性状态")
+                return results
             items = response if isinstance(response, list) else [response]
-            matches = [item for item in items if isinstance(item, dict)
-                       and type(item.get("code")) is int and item["code"] == 0
-                       and method.keys() <= item.keys() and self._matches_control_target(item, method)]
-            if len(matches) != 1 or matches[0].get("value") is None:
-                return "unavailable"
-            actual = matches[0]["value"]
-            if type(expected) is bool or type(actual) is bool:
-                same = type(actual) is type(expected) and actual == expected
-            else:
-                same = actual == expected
-            return "matched" if same else "different"
+            for index, method, expected in checks:
+                matches = [item for item in items if isinstance(item, dict)
+                           and type(item.get("code")) is int and item["code"] == 0
+                           and method.keys() <= item.keys() and self._matches_control_target(item, method)]
+                if len(matches) != 1 or matches[0].get("value") is None:
+                    continue
+                actual = matches[0]["value"]
+                if type(expected) is bool or type(actual) is bool:
+                    same = type(actual) is type(expected) and actual == expected
+                else:
+                    same = actual == expected
+                results[index] = "matched" if same else "different"
+            return results
 
     async def set_property(
         self,
