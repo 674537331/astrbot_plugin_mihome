@@ -509,8 +509,9 @@ svg { display: block; fill: currentColor; }
 .search-box input { height: 40px; padding: 8px 12px 8px 38px; font-size: 12px; }
 .filter-label select { height: 40px; padding: 8px 32px 8px 11px; font-size: 12px; }
 .search-box input:focus, .filter-label select:focus, .device-field input:focus, .device-field select:focus { border-color: var(--mi-green); background: var(--bg-elevated); box-shadow: var(--focus); }
-.device-summary { color: var(--text-secondary); font-size: 11px; text-align: right; }
-.device-list { display: grid; gap: 10px; padding-bottom: 92px; }
+.device-summary { grid-column: 1 / -1; color: var(--text-secondary); font-size: 11px; text-align: right; }
+.device-list { display: grid; gap: 10px; }
+.device-category-actions { margin-top: 14px; padding-bottom: 92px; }
 .device-item {
   display: grid;
   grid-template-columns: minmax(220px, 1.3fr) minmax(180px, 1fr) minmax(190px, 1fr) auto;
@@ -835,7 +836,7 @@ svg { display: block; fill: currentColor; }
   .device-item { grid-template-columns: 1fr; gap: 12px; }
   .device-action { grid-column: auto; justify-self: stretch; }
   .device-action .button { width: 100%; }
-  .device-list { padding-bottom: 16px; }
+  .device-category-actions { padding-bottom: 16px; }
   .save-dock { display: none !important; }
   .scene-layout { grid-template-columns: 1fr; }
   .tool-card, .scene-card { padding: 18px; }

@@ -49,7 +49,10 @@ from .device_profiles import (
     resolve_effective_category,
 )
 from .control_tools import control_tool_settings, scene_tool_settings
-from .mihome_client import MiHomeAuthError, MiHomeClientError, MiHomeControlError, MiHomeSpecError
+from .mihome_client import (
+    MiHomeAuthError, MiHomeClientError, MiHomeControlError,
+    MiHomeCredentialStorageError, MiHomeSpecError,
+)
 from ._miot_spec_v2 import SpecError, device_type, validate_urn
 from .speaker_policy import (
     SPEAKER_MODEL, MAX_BROADCAST_DEVICES, broadcast_failure, speaker_settings,
@@ -335,6 +338,8 @@ def _safe_handler(
             )
         except MiHomeSpecError as exc:
             return json_response({"ok": False, "error": _redact_text(exc)}, status_code=422)
+        except MiHomeCredentialStorageError as exc:
+            return json_response({"ok": False, "error": _redact_text(exc)}, status_code=503)
         except MiHomeClientError as exc:
             logger.warning(
                 "[MiHome WebUI] 米家客户端请求失败: %s",
@@ -431,7 +436,7 @@ class MiHomeWebAPI:
                     removed = await self._client.logout()
                 except MiHomeClientError:
                     client_status = await self._client.get_login_status()
-                    if not client_status.get("auth_exists"):
+                    if client_status.get("auth_exists") is False:
                         await self._finish_account_runtime_reset(login_task)
                     raise
                 await self._finish_account_runtime_reset(login_task)
@@ -991,6 +996,10 @@ class MiHomeWebAPI:
             self._ensure_operation_available(allow_login_task=True)
             async with self._operation_lock:
                 client_status = await self._client.get_login_status()
+                if client_status.get("auth_exists") is None:
+                    raise MiHomeCredentialStorageError(
+                        client_status.get("credential_storage_error") or "登录凭证状态无法确认。"
+                    )
                 if client_status.get("auth_exists"):
                     self._login_result = {
                         "status": "already_logged_in",

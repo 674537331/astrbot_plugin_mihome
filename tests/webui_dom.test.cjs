@@ -47,7 +47,7 @@ async function openPage(t, api = {}) {
   return { find, window };
 }
 
-test("bulk alias and category suggestions obey the visible rows and skip duplicate cloud names", async (t) => {
+test("bulk alias suggestions obey the visible rows and skip duplicate cloud names", async (t) => {
   const { find, window } = await openPage(t);
   const filter = find("#device-filter");
   filter.value = "offline";
@@ -59,17 +59,91 @@ test("bulk alias and category suggestions obey the visible rows and skip duplica
 
   filter.value = "online";
   filter.dispatchEvent(new window.Event("change"));
-  find("#suggest-categories").click();
-  assert.equal(find('[data-device-category="two"]').value, "插座类别");
+  find("#suggest-mappings").click();
   assert.equal(find('[data-device-alias="two"]').value, "旧主别名");
 
   filter.value = "unknown";
   filter.dispatchEvent(new window.Event("change"));
   assert.equal(find("#device-list [data-did]").dataset.did, "three");
-  filter.value = "unmapped";
-  filter.dispatchEvent(new window.Event("change"));
-  find("#suggest-categories").click();
 });
+
+const classificationDevices = [
+  {
+    did: "living", name: "客厅米家空调", online: true, suggested_category: "空调类别",
+    mappings: [{ alias: "客厅空调", category: "无类别" }, { alias: "客厅冷气", category: "无类别" }],
+  },
+  {
+    did: "bedroom", name: "卧室米家空调", online: false, suggested_category: "空调类别",
+    mappings: [{ alias: "卧室空调", category: "开关类别" }, { alias: "卧室冷气", category: "无类别" }],
+  },
+  {
+    did: "unknown", name: "未知设备",
+    mappings: [{ alias: "未知设备", category: "无类别" }],
+  },
+  {
+    did: "missing", name: "失联设备", missing_from_cloud: true, suggested_category: "插座类别",
+    mappings: [{ alias: "失联设备", category: "无类别" }],
+  },
+  { did: "unmapped", name: "未绑定空调", suggested_category: "空调类别" },
+];
+
+for (const mode of ["all", "remaining"]) {
+  test("category recognition previews all aliases and saves only after confirmation: " + mode, async (t) => {
+    const submissions = [];
+    const { find, window } = await openPage(t, {
+      devices: classificationDevices,
+      post: async (endpoint, payload) => {
+        assert.equal(endpoint, "devices/mappings");
+        submissions.push(payload);
+        return payload.confirm
+          ? { ok: true, revision: "updated", tool_revision: "tool-revision" }
+          : { ok: true, revision: "preview" };
+      },
+    });
+    const filter = find("#device-filter");
+    filter.value = "online";
+    filter.dispatchEvent(new window.Event("change"));
+    assert.equal(find('[data-did="bedroom"]'), null);
+    const living = find('[data-device-category="living"]');
+    living.value = "开关类别";
+    living.dispatchEvent(new window.Event("change", { bubbles: true }));
+    const manualCategory = mode === "all" ? "空调类别" : "开关类别";
+    const button = () => find(`#recognize-${mode}-categories`);
+    button().click();
+    await tick();
+
+    assert.equal(submissions.length, 1);
+    assert.equal(submissions[0].revision, "revision");
+    assert.equal(submissions[0].confirm, undefined);
+    assert.deepEqual(Object.fromEntries(submissions[0].mappings.map(({ alias, category }) => [alias, category])), {
+      客厅空调: manualCategory, 客厅冷气: "空调类别",
+      卧室空调: manualCategory, 卧室冷气: "空调类别",
+      未知设备: "无类别", 失联设备: "无类别",
+    });
+    assert.match(find("#dialog-summary").textContent, new RegExp(`补充 2 项，覆盖 ${mode === "all" ? 2 : 0} 项，无法识别 2 项`));
+    find("#dialog-cancel").click();
+    await tick();
+    assert.equal(submissions.length, 1);
+    assert.equal(find('[data-device-category="living"]').value, "开关类别");
+    assert.equal(find('[data-did="living"] [data-legacy-category]').value, "无类别");
+
+    button().click();
+    await tick();
+    find("#dialog-confirm").click();
+    await tick();
+    assert.equal(submissions.length, 3);
+    assert.equal(submissions[2].confirm, true);
+    assert.equal(submissions[2].revision, "preview");
+    assert.deepEqual(submissions[2].mappings, submissions[1].mappings);
+    assert.equal(find('[data-device-category="living"]').value, manualCategory);
+    assert.equal(find('[data-did="living"] [data-legacy-category]').value, "空调类别");
+    assert.equal(find("#mapping-save-dock").hidden, true);
+    filter.value = "all";
+    filter.dispatchEvent(new window.Event("change"));
+    assert.equal(find('[data-device-category="bedroom"]').value, manualCategory);
+    assert.equal(find('[data-did="bedroom"] [data-legacy-category]').value, "空调类别");
+  });
+}
 
 test("secondary alias editing and removal reach the existing mapping preview", async (t) => {
   const previews = [];

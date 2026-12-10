@@ -791,6 +791,21 @@ class ClientCompatibilityTests(unittest.TestCase):
                 path.write_text(json.dumps(spec), encoding="utf-8")
                 self.assertIsNone(client_module.MiHomeClient._read_spec_v2_cache(path, urn))
 
+    def test_v2_cache_path_permission_error_is_reported_before_fetching(self):
+        urn = "urn:miot-spec-v2:device:light:0000A001:example-light:1"
+        with tempfile.TemporaryDirectory() as temp_dir:
+            client = object.__new__(client_module.MiHomeClient)
+            client.data_manager = MagicMock()
+            client.data_manager.get_auth_path.return_value = str(Path(temp_dir) / "auth.json")
+            denied = PermissionError("path denied")
+            for side_effect in ([denied], [False, denied]):
+                with self.subTest(path_checks=len(side_effect)), patch.object(
+                    client_module, "is_link_or_reparse_point", side_effect=side_effect,
+                ), patch.object(client_module.subprocess, "run") as fetch:
+                    with self.assertRaisesRegex(client_module.MiHomeSpecError, "缓存路径无法访问"):
+                        client._load_or_fetch_device_spec_v2(urn, force=True)
+                    fetch.assert_not_called()
+
     def test_incompatible_spec_cache_is_ignored(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             cache_path = Path(temp_dir) / "broken.json"
@@ -1000,7 +1015,7 @@ class DataManagerCredentialTests(unittest.TestCase):
         manager.auth_path.exists.return_value = True
 
         self.assertTrue(manager.clear_auth_file())
-        manager.auth_path.unlink.assert_called_once_with()
+        manager.auth_path.unlink.assert_called_once_with(missing_ok=True)
 
     def test_clear_auth_reports_permission_failure(self):
         manager = object.__new__(data_manager_module.MiHomeDataManager)
@@ -1009,6 +1024,16 @@ class DataManagerCredentialTests(unittest.TestCase):
         manager.auth_path.unlink.side_effect = PermissionError("locked")
 
         self.assertFalse(manager.clear_auth_file())
+
+    def test_clear_auth_cannot_treat_a_denied_path_as_missing(self):
+        manager = object.__new__(data_manager_module.MiHomeDataManager)
+        manager.auth_path = MagicMock()
+        manager.auth_path.exists.return_value = False
+        manager.auth_path.lstat.side_effect = PermissionError("path denied")
+        with self.assertRaises(PermissionError):
+            manager.auth_exists()
+        self.assertFalse(manager.clear_auth_file())
+        manager.auth_path.unlink.assert_not_called()
 
     def test_auth_file_is_hardened_to_owner_only_on_posix(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -1396,6 +1421,18 @@ class ClientCloudResultTests(unittest.IsolatedAsyncioTestCase):
         client.data_manager.update_state.assert_called_once_with(
             last_login_error="本地登录凭证移除失败，请检查文件权限",
         )
+
+    async def test_auth_probe_failure_is_an_unknown_credential_state(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client._login_status = client_module.LOGIN_IDLE
+        client.api = object()
+        client.data_manager = MagicMock()
+        client.data_manager.auth_exists.side_effect = PermissionError("path denied")
+        status = await client.get_login_status({})
+        self.assertIsNone(status["auth_exists"])
+        self.assertIn("插件数据目录权限", status["credential_storage_error"])
+        with self.assertRaisesRegex(client_module.MiHomeCredentialStorageError, "登录凭证路径无法访问"):
+            client._check_api()
 
     async def test_logout_keeps_auth_when_login_worker_cannot_stop(self):
         class StuckProcess:

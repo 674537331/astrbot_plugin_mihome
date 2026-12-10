@@ -62,6 +62,7 @@ def load_web_api_module():
     client_module.MiHomeAuthError = MiHomeAuthError
     client_module.MiHomeClientError = MiHomeClientError
     client_module.MiHomeControlError = MiHomeControlError
+    client_module.MiHomeCredentialStorageError = type("MiHomeCredentialStorageError", (MiHomeClientError,), {})
     client_module.MiHomeSpecError = type("MiHomeSpecError", (MiHomeClientError,), {})
     client_module.ControlOutcome = __import__("enum").StrEnum("ControlOutcome", {"CONFIRMED": "cloud_confirmed"})
     sys.modules[client_module.__name__] = client_module
@@ -475,6 +476,34 @@ class WebAPIBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(category_map["客厅灯"], "开关类别")
 
+    def test_category_only_save_updates_the_original_json_and_preserves_control(self):
+        mapping = {"客厅空调": "123", "客厅冷气": "123"}
+        categories = {"客厅空调": "开关类别", "客厅冷气": "无类别"}
+        control = {"enable": True, "admin_only": True, "allowed_devices": list(mapping)}
+        api, plugin = self.build_api({
+            "device_map": json.dumps(mapping), "device_category_map": json.dumps(categories),
+            "control_tool": control,
+        })
+        submission = {
+            "mappings": [
+                {"alias": alias, "did": did, "category": "空调类别"}
+                for alias, did in mapping.items()
+            ],
+            "revision": self.mapping_revision(api),
+        }
+        self.set_request_payload(submission)
+        preview = asyncio.run(api.save_device_mappings())["payload"]
+        self.assertEqual(json.loads(plugin.config["device_category_map"]), categories)
+        self.assertEqual(plugin.config.save_count, 0)
+        self.assertEqual(len(preview["changes"]["changed"]), 2)
+        self.assertEqual(preview["changes"]["control_allowlist_removed"], [])
+        self.set_request_payload({**submission, "revision": preview["revision"], "confirm": True})
+        self.assertTrue(asyncio.run(api.save_device_mappings())["payload"]["saved"])
+        self.assertEqual(json.loads(plugin.config["device_category_map"]), dict.fromkeys(mapping, "空调类别"))
+        self.assertEqual(json.loads(plugin.config["device_map"]), mapping)
+        self.assertEqual(plugin.config["control_tool"], control)
+        self.assertEqual(plugin.config.save_count, 1)
+
     def test_plug_category_roundtrips_and_matches_reported_model(self):
         api, _plugin = self.build_api()
         _devices, categories = api._parse_mapping_rows({"mappings": [
@@ -712,6 +741,24 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertEqual(auth["last_error_scope"], "authorization")
         self.assertEqual(auth["credential_state"], "invalid")
         self.assertTrue(auth["authorization_problem"])
+
+    def test_unreadable_credentials_keep_account_snapshot_after_failed_logout(self):
+        api, plugin = self.build_api()
+        message = "登录凭证路径无法访问，请检查插件数据目录权限"
+        plugin.client.get_login_status = AsyncMock(return_value={
+            "auth_exists": None, "credential_storage_error": message,
+        })
+        plugin.client.logout = AsyncMock(side_effect=self.web.MiHomeCredentialStorageError(message))
+        api._device_snapshot = [{"did": "123", "name": "现有设备"}]
+        response = asyncio.run(api.get_status())
+        auth = response["payload"]["auth"]
+        self.assertEqual(auth["credential_state"], "attention")
+        self.assertIn("权限", auth["last_login_error"])
+        self.set_request_payload({"confirm": "退出登录"})
+        response = asyncio.run(self.web._safe_handler(api.logout)())
+        self.assertEqual(response["status_code"], 503)
+        self.assertEqual(response["payload"]["error"], message)
+        self.assertEqual(api._device_snapshot, [{"did": "123", "name": "现有设备"}])
 
     def test_auth_poll_prefers_current_terminal_login_detail(self):
         api, plugin = self.build_api()
@@ -1296,9 +1343,10 @@ class WebUIStaticContractTests(unittest.TestCase):
         self.assertIn("#12875d", style.lower())
         self.assertNotIn("#ff6900", style.lower())
         self.assertIn('id="save-device-mappings"', html)
-        self.assertIn(
-            '$("#save-device-mappings").addEventListener("click", reviewAndSaveMappings)',
+        self.assertRegex(
             script,
+            r'\$\("#save-device-mappings"\)\.addEventListener\("click", '
+            r'(?:reviewAndSaveMappings|\(\) => reviewAndSaveMappings\(\))\)',
         )
         self.assertIn(".save-dock { display: none !important; }", style)
         self.assertIn("state.tools = normalizeTools(saved)", script)

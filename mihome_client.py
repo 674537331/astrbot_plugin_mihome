@@ -98,6 +98,7 @@ SPEC_MEMORY_BYTES = 6 * 1024 * 1024
 SPEC_DISK_BYTES = 64 * 1024 * 1024
 SPEC_DISK_ENTRIES = 128
 SPEC_RETRY_DELAY = 15.0
+SPEC_CACHE_ACCESS_ERROR = "设备规格缓存路径无法访问，请检查插件数据目录权限"
 PREPARED_DEVICE_CACHE_TTL = 60.0
 PREPARED_DEVICE_CACHE_MAX_SIZE = 64
 DEVICE_DIRECTORY_TTL = 60.0
@@ -134,6 +135,10 @@ class MiHomeSpecError(MiHomeClientError):
 
 class MiHomeAuthError(MiHomeClientError):
     pass
+
+
+class MiHomeCredentialStorageError(MiHomeClientError):
+    """The local credential path could not be inspected or cleared."""
 
 
 class MiHomeControlError(MiHomeClientError):
@@ -478,7 +483,7 @@ class MiHomeClient:
     def _cleanup_new_login_auth(self, auth_existed_before: bool) -> bool:
         """只回滚当前登录尝试新建的凭证，不触碰进入本轮前已有的文件。"""
 
-        if auth_existed_before or not self.data_manager.auth_exists():
+        if auth_existed_before:
             return True
         return self.data_manager.clear_auth_file()
 
@@ -537,12 +542,21 @@ class MiHomeClient:
         if self._login_status != LOGIN_IDLE:
             raise MiHomeClientError("登录沙盒正在运行中。")
 
+    def _auth_exists(self) -> bool:
+        try:
+            return self.data_manager.auth_exists()
+        except OSError as exc:
+            raise MiHomeCredentialStorageError(
+                "登录凭证路径无法访问，请检查插件数据目录权限"
+            ) from exc
+
     def _check_api(self):
+        auth_exists = self._auth_exists()
         if not self.api:
             raise MiHomeClientError(
                 "米家登录凭证当前不可用，请在米家管理中退出登录后重新授权。"
             )
-        if not self.data_manager.auth_exists():
+        if not auth_exists:
             raise MiHomeAuthError("login_required")
 
     def account_fingerprint(self) -> str:
@@ -860,9 +874,20 @@ class MiHomeClient:
         return f"{value}{self._unit_suffix(getattr(prop_info, 'unit', ''))}"
 
     @staticmethod
+    def _check_spec_cache_path(path: Path, *, directory: bool = False) -> None:
+        try:
+            invalid = is_link_or_reparse_point(path)
+            if not invalid:
+                invalid = not path.is_dir() if directory else path.exists() and not path.is_file()
+        except OSError as exc:
+            raise MiHomeSpecError(SPEC_CACHE_ACCESS_ERROR) from exc
+        if invalid:
+            label = "目录" if directory else "路径"
+            raise MiHomeSpecError(f"设备规格缓存{label}类型异常")
+
+    @staticmethod
     def _read_spec_v2_cache(path: Path, urn: str) -> Optional[Dict[str, Any]]:
-        if is_link_or_reparse_point(path) or (path.exists() and not path.is_file()):
-            raise MiHomeSpecError("设备规格缓存路径类型异常")
+        MiHomeClient._check_spec_cache_path(path)
         try:
             stat = path.stat()
             age = time.time() - stat.st_mtime
@@ -871,6 +896,8 @@ class MiHomeClient:
             with path.open("r", encoding="utf-8") as file:
                 spec = json.load(file)
             validate_spec(spec, urn)
+        except PermissionError as exc:
+            raise MiHomeSpecError(SPEC_CACHE_ACCESS_ERROR) from exc
         except (OSError, ValueError, OverflowError, RecursionError):
             return None
         return spec
@@ -911,12 +938,10 @@ class MiHomeClient:
         except SpecError as exc:
             raise MiHomeSpecError("设备规格 URN 无效，请重新同步云端设备") from exc
         cache_dir = Path(self.data_manager.get_auth_path()).parent
-        if is_link_or_reparse_point(cache_dir) or not cache_dir.is_dir():
-            raise MiHomeSpecError("设备规格缓存目录类型异常")
+        self._check_spec_cache_path(cache_dir, directory=True)
         filename = miot_cache_filename(urn)
         cache_path = cache_dir / filename
-        if is_link_or_reparse_point(cache_path) or (cache_path.exists() and not cache_path.is_file()):
-            raise MiHomeSpecError("设备规格缓存路径类型异常")
+        self._check_spec_cache_path(cache_path)
 
         memory = getattr(self, "_spec_memory", None)
         if memory is None:
@@ -1293,8 +1318,14 @@ class MiHomeClient:
             credential_storage_error,
             login_state_recovered,
         ) = self._retry_pending_login_state(dict(state))
+        try:
+            auth_exists = self._auth_exists()
+        except MiHomeCredentialStorageError as exc:
+            auth_exists = None
+            credential_storage_error = str(exc)
+            login_state_recovered = False
         return {
-            "auth_exists": self.data_manager.auth_exists(),
+            "auth_exists": auth_exists,
             "login_in_progress": self._login_status != LOGIN_IDLE,
             "last_login_at": state.get("last_login_at", ""),
             "last_login_error": state.get("last_login_error", ""),
@@ -1329,7 +1360,7 @@ class MiHomeClient:
                 self.data_manager.update_state(
                     last_login_error="本地登录凭证移除失败，请检查文件权限",
                 )
-                raise MiHomeClientError(
+                raise MiHomeCredentialStorageError(
                     "本地登录凭证移除失败，请检查文件权限后重试"
                 )
             self._clear_pending_login_state()
@@ -1392,7 +1423,7 @@ class MiHomeClient:
                     message = "登录凭证存储路径安全检查失败，请检查数据目录权限"
                     self.data_manager.update_state(last_login_error=message)
                     return {"status": "error", "message": message}
-                auth_existed_before = self.data_manager.auth_exists()
+                auth_existed_before = self._auth_exists()
                 self._clear_pending_login_state()
                 self._login_generation = getattr(self, "_login_generation", 0) + 1
                 login_generation = self._login_generation
@@ -1527,6 +1558,8 @@ class MiHomeClient:
                 safe_error = "登录失败，且登录进程未能安全停止"
             elif not cleanup_ok:
                 safe_error = "登录失败，且临时凭证清理失败，请检查文件权限"
+            elif isinstance(e, MiHomeCredentialStorageError):
+                safe_error = str(e)
             else:
                 safe_error = f"登录流程失败: {type(e).__name__}"
             self.data_manager.update_state(last_login_error=safe_error)
@@ -2588,7 +2621,7 @@ class MiHomeClient:
             self._handle_control_exception(e, device_name)
 
     def _handle_scene_exception(self, e: Exception, scene_name: str):
-        if isinstance(e, MiHomeAuthError):
+        if isinstance(e, (MiHomeAuthError, MiHomeCredentialStorageError)):
             raise e
         if isinstance(e, asyncio.TimeoutError):
             self.data_manager.update_state(last_scene_error="场景执行超时", last_scene_name=scene_name)
@@ -2626,7 +2659,7 @@ class MiHomeClient:
             raise MiHomeSceneError("internal_error") from e
 
     def _handle_control_exception(self, error: Exception, device_name: str):
-        if isinstance(error, MiHomeAuthError):
+        if isinstance(error, (MiHomeAuthError, MiHomeCredentialStorageError)):
             raise error
         if isinstance(error, MiHomeControlError):
             reason = str(error)

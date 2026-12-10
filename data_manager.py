@@ -73,21 +73,24 @@ class MiHomeDataManager:
     def auth_storage_is_secure(self) -> bool:
         if not self._harden_path(self.data_dir, 0o700, "插件数据目录"):
             return False
-        if is_link_or_reparse_point(self.auth_path):
-            logger.error("[MiHome] 登录凭证路径不能是链接或重解析点")
+        try:
+            if is_link_or_reparse_point(self.auth_path):
+                logger.error("[MiHome] 登录凭证路径不能是链接或重解析点")
+                return False
+            if self.auth_path.exists():
+                return self.harden_auth_file()
+        except OSError as exc:
+            logger.error(f"[MiHome] 登录凭证路径无法访问: {type(exc).__name__}")
             return False
-        if self.auth_path.exists():
-            return self.harden_auth_file()
         return True
 
     def clear_auth_file(self) -> bool:
-        if not self.auth_exists():
-            return True
         try:
-            self.auth_path.unlink()
+            if self.auth_exists():
+                self.auth_path.unlink(missing_ok=True)
             return True
         except Exception as e:
-            logger.error(f"[MiHome] 文件移除失败: {e}")
+            logger.error(f"[MiHome] 登录凭证移除失败: {type(e).__name__}")
             return False
 
     def clear_state_backups(self) -> bool:
@@ -122,14 +125,14 @@ class MiHomeDataManager:
 
     def load_state(self) -> Dict[str, Any]:
         with self._state_lock:
-            if self._state_storage_is_linked():
-                logger.error("[MiHome] 状态文件不能是链接或重解析点")
-                self._state_corrupt = False
-                return {}
-            if not self.state_path.exists():
-                self._state_corrupt = False
-                return {}
             try:
+                if self._state_storage_is_linked():
+                    logger.error("[MiHome] 状态文件不能是链接或重解析点")
+                    self._state_corrupt = False
+                    return {}
+                if not self.state_path.exists():
+                    self._state_corrupt = False
+                    return {}
                 with self.state_path.open("r", encoding="utf-8") as f:
                     state = json.load(f)
                 if not isinstance(state, dict):
@@ -137,7 +140,7 @@ class MiHomeDataManager:
                 self._state_corrupt = False
                 return state
             except Exception as e:
-                logger.debug(f"[MiHome] 状态文件读取忽略: {e}")
+                logger.debug(f"[MiHome] 状态文件读取忽略: {type(e).__name__}")
                 self._state_corrupt = True
                 return {}
 

@@ -1162,7 +1162,9 @@ function updateConfigEditingState() {
   $("#reset-mappings").disabled = disabled;
   $("#sync-devices").disabled = disabled;
   $("#suggest-mappings").disabled = disabled;
-  $("#suggest-categories").disabled = disabled;
+  const recognitionDisabled = disabled || state.authLoggingOut || !state.mappingRevision;
+  $("#recognize-all-categories").disabled = recognitionDisabled;
+  $("#recognize-remaining-categories").disabled = recognitionDisabled;
   $("#review-mappings").disabled = disabled;
   [
     "#tool-readonly",
@@ -1258,7 +1260,7 @@ function formatServerMappingChanges(changes, fallback) {
   return lines.length ? lines : fallback;
 }
 
-async function reviewAndSaveMappings() {
+async function reviewAndSaveMappings(recognition = null) {
   if (state.authLoggingOut) return;
   if (!state.loaded.devices || !state.mappingRevision) {
     showToast("设备配置尚未载入", "请先刷新设备管理页面", "error");
@@ -1284,12 +1286,12 @@ async function reviewAndSaveMappings() {
   }
 
   const changes = getMappingChanges();
-  if (!changes.length) {
+  if (!changes.length && !recognition) {
     showToast("没有待保存的修改", "", "warning");
     return;
   }
 
-  const mappings = collectMappings();
+  const mappings = recognition?.mappings ?? collectMappings();
   const baseRevision = state.mappingRevision;
   const configGeneration = ++state.configGeneration;
   const dataGeneration = state.dataGeneration;
@@ -1308,10 +1310,14 @@ async function reviewAndSaveMappings() {
       throw new Error("后端未返回配置版本，请刷新后重试");
     }
     setMappingSaveLoading(false);
+    const summary = formatServerMappingChanges(preview && preview.changes, mappingSummary(changes));
+    if (recognition) summary.unshift(recognition.summary);
     const confirmed = await openDialog({
-      title: "保存设备映射？",
-      message: "以下修改已通过后端校验。确认后才会写入插件配置，聊天命令与只读 Tool 将使用新的映射。",
-      summary: formatServerMappingChanges(preview && preview.changes, mappingSummary(changes)),
+      title: recognition ? "保存自动识别结果？" : "保存设备映射？",
+      message: recognition
+        ? "确认后会保存识别结果和当前编辑的设备映射。聊天命令与只读 Tool 将使用保存后的分类。"
+        : "以下修改已通过后端校验。确认后才会写入插件配置，聊天命令与只读 Tool 将使用新的映射。",
+      summary,
       confirmLabel: "确认保存",
     });
     if (!confirmed || !isCurrent() || state.authLoggingOut) return;
@@ -1329,9 +1335,14 @@ async function reviewAndSaveMappings() {
     }
     state.configGeneration += 1;
     state.mappingRevision = nextMappingRevision;
+    const savedCategories = new Map(mappings.map(({ alias, category }) => [alias, category]));
     state.devices.forEach((device) => {
       device.alias = device.alias.trim();
-      device.legacyMappings = device.legacyMappings.map(({ alias, category }) => ({ alias: alias.trim(), category }))
+      device.category = savedCategories.get(device.alias) ?? device.category;
+      device.legacyMappings = device.legacyMappings.map(({ alias, category }) => ({
+        alias: alias.trim(),
+        category: savedCategories.get(alias.trim()) ?? category,
+      }))
         .filter(({ alias }) => alias);
       if (!device.alias && device.legacyMappings.length) {
         const primary = device.legacyMappings.shift();
@@ -1360,19 +1371,35 @@ async function reviewAndSaveMappings() {
   }
 }
 
-function suggestCategories() {
+async function recognizeCategories(overwrite) {
   if (state.mappingSaving || state.toolSaving || state.deviceLoading || state.toolLoading) return;
-  const visible = new Set($$("#device-list [data-did]").map((node) => node.dataset.did));
-  let count = 0;
-  for (const device of state.devices) {
-    if (visible.has(device.did) && !device.missingFromCloud && device.alias.trim()
-        && device.category === "无类别" && device.suggestedCategory !== "无类别") {
-      device.category = device.suggestedCategory;
-      count++;
+  const suggestions = new Map(
+    state.devices.filter((device) => !device.missingFromCloud)
+      .map((device) => [device.did, device.suggestedCategory]),
+  );
+  const mappings = collectMappings();
+  let filled = 0;
+  let replaced = 0;
+  let unresolved = 0;
+  for (const mapping of mappings) {
+    const unclassified = mapping.category === "无类别";
+    if (!overwrite && !unclassified) continue;
+    const suggestion = suggestions.get(mapping.did);
+    if (!suggestion || suggestion === "无类别") {
+      unresolved += 1;
+      continue;
     }
+    if (suggestion === mapping.category) continue;
+    mapping.category = suggestion;
+    if (unclassified) filled += 1;
+    else replaced += 1;
   }
-  renderDevices();
-  showToast("已填充 " + count + " 个类别建议，检查后保存；不会自动开放控制权限。");
+  const summary = `补充 ${filled} 项，覆盖 ${replaced} 项，无法识别 ${unresolved} 项。`;
+  if (!filled && !replaced) {
+    showToast("分类没有变化", summary, "warning");
+    return;
+  }
+  await reviewAndSaveMappings({ mappings, summary });
 }
 
 function suggestMappings() {
@@ -2372,11 +2399,12 @@ function bindEvents() {
   $("#account-logout").addEventListener("click", logout);
   $("#sync-devices").addEventListener("click", syncDevices);
   $("#sync-scenes").addEventListener("click", syncScenes);
-  $("#review-mappings").addEventListener("click", reviewAndSaveMappings);
-  $("#save-device-mappings").addEventListener("click", reviewAndSaveMappings);
+  $("#review-mappings").addEventListener("click", () => reviewAndSaveMappings());
+  $("#save-device-mappings").addEventListener("click", () => reviewAndSaveMappings());
   $("#reset-mappings").addEventListener("click", resetMappings);
   $("#suggest-mappings").addEventListener("click", suggestMappings);
-  $("#suggest-categories").addEventListener("click", suggestCategories);
+  $("#recognize-all-categories").addEventListener("click", () => recognizeCategories(true));
+  $("#recognize-remaining-categories").addEventListener("click", () => recognizeCategories(false));
   $("#save-tools").addEventListener("click", saveTools);
   $("#run-diagnostics").addEventListener("click", runDiagnostics);
   $("#device-search").addEventListener("input", renderDevices);
