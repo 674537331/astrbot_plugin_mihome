@@ -117,6 +117,7 @@ _MAPPING_REVISION_KEYS = (
     "device_map",
     "device_category_map",
     "control_tool",
+    "speaker_tool",
 )
 _TOOL_REVISION_KEYS = (
     "scene_tool",
@@ -1437,6 +1438,9 @@ class MiHomeWebAPI:
             allowed_aliases & (removed_aliases | rebound_aliases)
         )
         summary["control_allowlist_removed"] = control_allowlist_removed
+        current_speaker = speaker_settings(self._config)
+        speaker_removed = sorted(set(current_speaker["allowed_devices"]) - set(new_device_map.values()))
+        summary["speaker_allowlist_removed_count"] = len(speaker_removed)
         if data.get("confirm") is not True:
             return json_response(
                 {
@@ -1456,6 +1460,8 @@ class MiHomeWebAPI:
             old_control_config = deepcopy(
                 self._config.get("control_tool", {})
             )
+            had_speaker_config = "speaker_tool" in self._config
+            old_speaker_config = deepcopy(self._config.get("speaker_tool"))
             self._config["device_map"] = json.dumps(
                 new_device_map,
                 ensure_ascii=False,
@@ -1475,9 +1481,16 @@ class MiHomeWebAPI:
                         if alias not in control_allowlist_removed
                     ],
                 }
+            if speaker_removed:
+                allowed = [did for did in current_speaker["allowed_devices"] if did not in speaker_removed]
+                self._config["speaker_tool"] = {"enable": bool(allowed) and current_speaker["enable"], "allowed_devices": allowed}
             try:
                 await self._persist_config()
             except Exception:
+                if had_speaker_config:
+                    self._config["speaker_tool"] = old_speaker_config
+                else:
+                    self._config.pop("speaker_tool", None)
                 self._config["device_map"] = old_device_raw
                 self._config["device_category_map"] = old_category_raw
                 if had_control_config:
@@ -1657,6 +1670,7 @@ class MiHomeWebAPI:
             return json_response({
                 "ok": True, "supported": self._speaker_model(did) == SPEAKER_MODEL,
                 "authorized": authorized, "revision": self._speaker_revision(),
+                "mapping_revision": self._config_revision(_MAPPING_REVISION_KEYS),
             })
 
     async def broadcast_speaker(self):
@@ -1671,7 +1685,12 @@ class MiHomeWebAPI:
             if not speaker_allowed(self._config, did, self._speaker_model(did)):
                 raise WebAPIError("该音箱未获得独立播报授权。", 403)
             try:
-                confirmed = await self._client.broadcast_text(did, message, alias)
+                confirmed = await self._client.broadcast_text(
+                    did, message, alias, authorization_guard=lambda: (
+                        self._mapping_snapshot()[0].get(alias) == did
+                        and speaker_allowed(self._config, did, self._speaker_model(did))
+                    ),
+                )
             except MiHomeControlError as exc:
                 reason = str(exc)
                 if reason == "speaker_rate_limited":

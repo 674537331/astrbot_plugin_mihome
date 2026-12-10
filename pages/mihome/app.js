@@ -1221,6 +1221,9 @@ function formatServerMappingChanges(changes, fallback) {
   if (removedFromControl.length) {
     lines.push(`安全调整：${removedFromControl.join("、")} 将从设备控制白名单移除`);
   }
+  if (changes.speaker_allowlist_removed_count) {
+    lines.push("安全调整：撤销 " + changes.speaker_allowlist_removed_count + " 台已解绑音箱的独立播报授权");
+  }
   return lines.length ? lines : fallback;
 }
 
@@ -1655,7 +1658,10 @@ function bindDeviceExtras(device, requestId, generation) {
     const result = await apiPost(ENDPOINTS.speakerSettings, {
       ...target, authorized, revision: speaker.revision, confirm: true,
     });
-    if (current()) updateSpeaker(result);
+    if (current()) {
+      updateSpeaker(result);
+      showToast("播报授权已保存", "如需修改设备映射，请先刷新设备列表。");
+    }
   });
   buttons[6].onclick = () => run(buttons[6], async () => {
     const input = $("#speaker-text");

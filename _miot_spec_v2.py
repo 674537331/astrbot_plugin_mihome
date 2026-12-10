@@ -6,6 +6,7 @@ does not grant permissions or infer a missing device URN from a short model.
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections import Counter
 from typing import Any
@@ -84,6 +85,32 @@ def _name_members(rows: list[dict], iid_key: str) -> None:
         raise SpecError("Ambiguous specification member names")
 
 
+def valid_property_metadata(row: dict) -> bool:
+    """Validate metadata from both official JSON and persisted normalized caches."""
+    range_ = row.get("range")
+    if range_ is not None:
+        if (not isinstance(range_, list) or len(range_) not in (2, 3)
+                or any(type(x) not in (int, float) or not math.isfinite(x) for x in range_)
+                or range_[0] > range_[1] or (len(range_) == 3 and range_[2] < 0)):
+            return False
+    unit = row.get("unit")
+    if unit is not None and (not isinstance(unit, str) or len(unit) > 64 or any(ord(x) < 32 for x in unit)):
+        return False
+    values = row.get("value-list")
+    if values is not None:
+        if not isinstance(values, list):
+            return False
+        for item in values:
+            if not isinstance(item, dict) or "value" not in item:
+                return False
+            value = item["value"]
+            if type(value) not in (bool, int, float, str) or (type(value) is float and not math.isfinite(value)):
+                return False
+            if isinstance(value, str) and len(value) > 512:
+                return False
+    return True
+
+
 def normalize_spec(urn: str, document: Any) -> dict:
     """Normalize an official JSON response while retaining action and unit metadata.
 
@@ -151,6 +178,8 @@ def normalize_spec(urn: str, document: Any) -> dict:
                 "description": _description(action), "in": inputs, "out": outputs,
                 "method": {"siid": siid, "aiid": aiid},
             })
+    if any(not valid_property_metadata(row) for row in properties):
+        raise SpecError("Invalid property metadata")
     _name_members(properties, "piid")
     _name_members(actions, "aiid")
     return {"version": SPEC_VERSION, "spec_type": urn,

@@ -313,7 +313,7 @@ class MiHomeControlPlugin(Star):
         if state is None:
             state = self.data_manager.load_state()
         did_to_model = state.get("did_to_model", {})
-        return str(did_to_model.get(did, "")).strip()
+        return str(did_to_model.get(did, "")).strip() if isinstance(did_to_model, dict) else ""
 
     def _get_cached_scenes(
         self,
@@ -1287,7 +1287,12 @@ class MiHomeControlPlugin(Star):
             return "该音箱尚未获得独立播报授权，请在米家管理的设备状态页授权。"
         try:
             message = validate_broadcast(message)
-            confirmed = await self.client.broadcast_text(did, message, alias)
+            confirmed = await self.client.broadcast_text(
+                did, message, alias, authorization_guard=lambda: (
+                    self._parse_device_map().get(alias) == did
+                    and speaker_allowed(self.config, did, self._get_model_by_did(did))
+                ),
+            )
             return "云端确认播报请求。" if confirmed is True else "云端已接收，但未确认播报结果。"
         except ValueError:
             return "播报内容须为 1–500 字的单行纯文本。"

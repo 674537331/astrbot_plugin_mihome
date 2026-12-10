@@ -96,3 +96,11 @@ class MiotV2Tests(unittest.TestCase):
         self.assertEqual(row["rw"], "r")
         self.assertEqual(row["description"], "brightness / 亮度")
         self.assertEqual(row["value-list"][0]["desc_zh_cn"], "低")
+
+    def test_malformed_range_and_unit_are_rejected(self):
+        for key, value in (("value-range", [1, 100, float("nan")]), ("value-range", "1-100"),
+                           ("unit", {"text": "percentage"})):
+            document = fixture()
+            document["services"][1]["properties"][1][key] = value
+            with self.subTest(key=key), self.assertRaises(adapter.SpecError):
+                adapter.normalize_spec(URN, document)

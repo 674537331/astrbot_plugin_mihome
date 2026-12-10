@@ -76,7 +76,7 @@ from .statistics_policy import (  # noqa: E402
 )
 from ._miot_spec_v2 import (  # noqa: E402
     SpecError, cache_filename as miot_cache_filename, service_qualified_aliases, validate_urn,
-    denied_action_name, verified_legacy_properties,
+    denied_action_name, verified_legacy_properties, valid_property_metadata,
 )
 
 LOGIN_IDLE = "idle"
@@ -845,6 +845,16 @@ class MiHomeClient:
             if any(not isinstance(row.get("service"), str)
                    or not isinstance(row.get("short_name"), str) for row in rows):
                 return None
+        try:
+            if any(not valid_property_metadata(row) for row in spec["properties"]):
+                return None
+            for row in spec["actions"]:
+                for key in ("in", "out"):
+                    values = row.get(key, [])
+                    if not isinstance(values, list) or any(type(i) is not int or i <= 0 for i in values):
+                        return None
+        except (TypeError, ValueError, OverflowError):
+            return None
         return spec
 
     def _load_or_fetch_device_spec_v2(self, urn: str, *, force: bool = False) -> Dict[str, Any]:
@@ -1525,6 +1535,8 @@ class MiHomeClient:
                 for d in (own + shared):
                     if isinstance(d, dict) and d.get("did"):
                         did_str = str(d["did"]).strip()
+                        if did_str in merged:
+                            continue  # Same precedence as device preparation: own before shared.
                         merged[did_str] = d
                         did_to_name[did_str] = str(d.get("name", "未知设备")).strip() or "未知设备"
                         did_to_model[did_str] = str(d.get("model", "")).strip()
@@ -2097,7 +2109,7 @@ class MiHomeClient:
                             )
                             if (
                                 not isinstance(item, dict)
-                                or item.get("code") != 0
+                                or type(item.get("code")) is not int or item["code"] != 0
                                 or item.get("value") is None
                             ):
                                 result["readable_keys"].append(norm_k)
@@ -2381,7 +2393,7 @@ class MiHomeClient:
             raise MiHomeControlError("speaker_rate_limited")
         cooldowns[did] = now
 
-    async def broadcast_text(self, did: str, text: str, device_name: str = "") -> bool:
+    async def broadcast_text(self, did: str, text: str, device_name: str = "", *, authorization_guard=None) -> bool:
         """Only the verified play-text action, never execute-text-directive."""
         text = validate_broadcast(text)
         self._check_idle()
@@ -2392,6 +2404,8 @@ class MiHomeClient:
                     self._prepare_device_sync, did, warn_after=15.0, operation="准备文本播报",
                 )
                 method = self._verified_broadcast_method(device, did)
+                if authorization_guard is not None and not authorization_guard():
+                    raise MiHomeControlError("control_permission_changed")
                 self._reserve_broadcast(did)
                 # Upstream v5 speaker_play uses a plain single string in MIoT in.
                 method["in"] = [text]

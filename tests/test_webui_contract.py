@@ -323,7 +323,9 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试"})
         result = asyncio.run(api.broadcast_speaker())
         self.assertTrue(result["payload"]["confirmed"])
-        plugin.client.broadcast_text.assert_awaited_once_with("speaker-a", "测试", "音箱")
+        plugin.client.broadcast_text.assert_awaited_once()
+        self.assertEqual(plugin.client.broadcast_text.await_args.args, ("speaker-a", "测试", "音箱"))
+        self.assertTrue(plugin.client.broadcast_text.await_args.kwargs["authorization_guard"]())
         plugin.config["device_map"] = {"音箱": "speaker-b"}
         self.set_request_payload({"alias": "音箱", "did": "speaker-b", "text": "测试"})
         denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
