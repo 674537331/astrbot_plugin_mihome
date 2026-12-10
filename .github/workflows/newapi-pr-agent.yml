@@ -9,12 +9,11 @@ permissions:
   pull-requests: write
   issues: write
 
-concurrency:
-  group: pr-agent-${{ github.event.issue.number }}
-  cancel-in-progress: true
-
 jobs:
   review:
+    concurrency:
+      group: pr-agent-${{ github.event.issue.number }}
+      cancel-in-progress: true
     if: >-
       github.event.issue.pull_request &&
       github.event.issue.state == 'open' &&
