@@ -2334,15 +2334,26 @@ class MiHomeClient:
                 )
                 self._check_expected_device(device, expected_model)
                 method = self._build_action_method(device, did, action)
-                if action == "play-text":
-                    verified = self._verified_broadcast_method(device, did)
-                    if method != verified or len(in_params) != 1 or in_params[0].get("piid") != 1:
-                        raise MiHomeControlError("speaker_schema_mismatch")
-                    validate_broadcast(in_params[0].get("value"))
-                    self._reserve_broadcast(did)
-                method["in"] = in_params
                 if authorization_guard is not None and not authorization_guard():
                     raise MiHomeControlError("control_permission_changed")
+                # Normalize the existing Tool's legacy PIID/value argument to v5's
+                # documented single-text input; also identify qualified aliases.
+                actions = getattr(device, "_miot_spec_metadata", {}).get("actions", [])
+                is_broadcast = action == "play-text" or any(
+                    row.get("short_name") == "play-text"
+                    and row.get("method") == {"siid": method["siid"], "aiid": method["aiid"]}
+                    for row in actions
+                )
+                if is_broadcast:
+                    verified = self._verified_broadcast_method(device, did)
+                    if (method != verified or len(in_params) != 1
+                            or not isinstance(in_params[0], dict) or in_params[0].get("piid") != 1):
+                        raise MiHomeControlError("speaker_schema_mismatch")
+                    message = validate_broadcast(in_params[0].get("value"))
+                    self._reserve_broadcast(did)
+                    method["in"] = [message]
+                else:
+                    method["in"] = in_params
                 response = await self._run_sync_call(
                     self.api.run_action,
                     method,

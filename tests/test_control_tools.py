@@ -2442,3 +2442,23 @@ class V830PaginationTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(page["devices"][0]["alias"], "客厅空调")
         self.assertIsNone(json.loads(await tools.list_devices(_Event(), query="客厅"))["next_offset"])
         self.assertIn("分页参数无效", await tools.list_devices(_Event(), limit=51))
+
+
+class V830LegacySpeakerTests(unittest.IsolatedAsyncioTestCase):
+    async def test_legacy_text_action_uses_v5_input(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client._login_status = client_module.LOGIN_IDLE
+        client._api_lock = asyncio.Lock()
+        client.data_manager = MagicMock()
+        client.api = types.SimpleNamespace(run_action=MagicMock(return_value={"code": 0}))
+        method = {"siid": 7, "aiid": 3}
+        device = types.SimpleNamespace(model="xiaomi.wifispeaker.oh2p",
+            action_list={"play-text": types.SimpleNamespace(method=method)},
+            _miot_spec_metadata={
+                "properties": [{"short_name": "text-content", "type": "string", "service": "intelligent-speaker",
+                                "method": {"siid": 7, "piid": 1}}],
+                "actions": [{"short_name": "play-text", "service": "intelligent-speaker", "in": [1], "method": method}],
+            })
+        client._prepare_device_sync = MagicMock(return_value=device)
+        self.assertTrue(await client.run_action_with_in("did", "play-text", [{"piid": 1, "value": "提醒"}]))
+        client.api.run_action.assert_called_once_with({"did": "did", "siid": 7, "aiid": 3, "in": ["提醒"]})

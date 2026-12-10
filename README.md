@@ -389,7 +389,7 @@ v8 继续读取原有 `device_map`、`device_category_map`、`scene_tool` 与只
 
 升级后建议：
 
-1. 将 AstrBot 升级到 `4.24.2` 或更高版本。
+1. 将 AstrBot 升级到 `4.26.0` 或更高版本。
 2. 在 AstrBot 使用的 Python 环境中执行 `python -m pip install -r requirements.txt` 同步依赖。
 3. 打开“米家管理”，同步设备并检查别名、类别和场景缓存。
 4. 新增的 `control_tool` 默认关闭；确需使用时，保留 `admin_only` 并逐项选择 `allowed_devices`。
