@@ -1409,34 +1409,7 @@ class WebUIStaticContractTests(unittest.TestCase):
         self.assertRegex(
             metadata,
             re.compile(
-                r'^astrbot_version:\s*">=4\.26\.0"\s*,
-                re.MULTILINE,
-            ),
-        )
-        changelog = CHANGELOG_PATH.read_text(encoding="utf-8")
-        self.assertRegex(
-            changelog,
-            re.compile(r"^## \[v8\.1\.1\] - 2026-07-24$", re.MULTILINE),
-        )
-
-        tree = ast.parse(MAIN_PATH.read_text(encoding="utf-8"))
-        imports = [
-            alias.name
-            for node in tree.body
-            if isinstance(node, ast.ImportFrom) and node.module == "web_api"
-            for alias in node.names
-        ]
-        self.assertIn("MiHomeWebAPI", imports)
-
-        for locale in ("zh-CN", "en-US"):
-            path = ROOT / ".astrbot-plugin" / "i18n" / f"{locale}.json"
-            data = json.loads(path.read_text(encoding="utf-8"))
-            self.assertIn("mihome", data["pages"])
-
-
-if __name__ == "__main__":
-    unittest.main()
-,
+                r'^astrbot_version:\s*">=4\.26\.0"\s*$',
                 re.MULTILINE,
             ),
         )
