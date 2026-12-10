@@ -978,21 +978,18 @@ class ClientCompatibilityTests(unittest.TestCase):
 class DataManagerCredentialTests(unittest.TestCase):
     def test_windows_reparse_point_is_rejected(self):
         path = MagicMock()
-        path.is_symlink.return_value = False
         path.lstat.return_value = types.SimpleNamespace(
-            st_file_attributes=0x0400
+            st_mode=stat.S_IFDIR, st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
         )
-        with patch.object(data_manager_module.os, "name", "nt"):
-            self.assertTrue(
-                data_manager_module.MiHomeDataManager
-                ._is_link_or_reparse_point(path)
-            )
+        self.assertTrue(data_manager_module.is_link_or_reparse_point(path))
+        with self.assertRaisesRegex(client_module.MiHomeSpecError, "路径类型异常"):
+            client_module.MiHomeClient._read_spec_v2_cache(path, "unused")
 
     def test_clear_auth_is_idempotent_when_file_is_absent(self):
         manager = object.__new__(data_manager_module.MiHomeDataManager)
         manager.auth_path = MagicMock()
         manager.auth_path.exists.return_value = False
-        manager.auth_path.is_symlink.return_value = False
+        manager.auth_path.lstat.side_effect = FileNotFoundError()
 
         self.assertTrue(manager.clear_auth_file())
         manager.auth_path.unlink.assert_not_called()
@@ -1031,7 +1028,7 @@ class DataManagerCredentialTests(unittest.TestCase):
         manager = object.__new__(data_manager_module.MiHomeDataManager)
         manager.data_dir = MagicMock()
         manager.auth_path = MagicMock()
-        manager.auth_path.is_symlink.return_value = True
+        manager.auth_path.lstat.return_value = types.SimpleNamespace(st_mode=stat.S_IFLNK)
         manager.auth_path.exists.return_value = False
         manager._harden_path = MagicMock(return_value=True)
 
@@ -2467,3 +2464,23 @@ class V830LegacySpeakerTests(unittest.IsolatedAsyncioTestCase):
         client._prepare_device_sync = MagicMock(return_value=device)
         self.assertTrue(await client.run_action_with_in("did", "play-text", [{"piid": 1, "value": "提醒"}]))
         client.api.run_action.assert_called_once_with({"did": "did", "siid": 7, "aiid": 3, "in": ["提醒"]})
+
+    async def test_non_speaker_inputs_use_schema_order_and_positional_values(self):
+        client = object.__new__(client_module.MiHomeClient)
+        client._login_status = client_module.LOGIN_IDLE
+        client._api_lock = asyncio.Lock()
+        client.data_manager = MagicMock()
+        client.api = types.SimpleNamespace(run_action=MagicMock(return_value={"code": 0}))
+        method = {"siid": 2, "aiid": 1}
+        prop = types.SimpleNamespace(type="uint", format="uint8", method={"siid": 2, "piid": 3})
+        device = types.SimpleNamespace(
+            action_list={"adjust": types.SimpleNamespace(method=method)},
+            prop_list={"level": prop},
+            _miot_spec_metadata={"actions": [{"short_name": "adjust", "in": [3], "method": method}]},
+        )
+        client._prepare_device_sync = MagicMock(return_value=device)
+        with self.assertRaisesRegex(client_module.MiHomeControlError, "action_signature_mismatch"):
+            await client.run_action_with_in("did", "adjust", [{"piid": 4, "value": "12"}])
+        client.api.run_action.assert_not_called()
+        self.assertTrue(await client.run_action_with_in("did", "adjust", [{"piid": 3, "value": "12"}]))
+        client.api.run_action.assert_called_once_with({"did": "did", "siid": 2, "aiid": 1, "in": [12]})

@@ -71,6 +71,16 @@ class MijiaAPI500CompatibilityTests(unittest.TestCase):
                 f"mijiaAPI 缺少登录接口 {method_name}",
             )
 
+    def test_pinned_refresh_hooks_match_the_plugin_adapter(self):
+        for name, parameters in {
+            "_init_session": ("self",),
+            "_get_location": ("self",),
+            "_save_auth_data": ("self",),
+            "_handle_ret": ("self", "fetch_ret", "verify_code"),
+        }.items():
+            with self.subTest(hook=name):
+                self.assertEqual(tuple(inspect.signature(getattr(self.api_class, name)).parameters), parameters)
+
     def test_business_requests_do_not_start_qr_login(self):
         client_source = (ROOT / "mihome_client.py").read_text(encoding="utf-8")
         self.assertNotIn("self.api.login(", client_source)

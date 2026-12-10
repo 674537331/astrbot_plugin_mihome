@@ -51,8 +51,11 @@ from .device_profiles import (
 from .control_tools import control_tool_settings, scene_tool_settings
 from .mihome_client import MiHomeAuthError, MiHomeClientError, MiHomeControlError, MiHomeSpecError
 from ._miot_spec_v2 import SpecError, device_type, validate_urn
-from .speaker_policy import SPEAKER_MODEL, MAX_BROADCAST_DEVICES, speaker_settings, speaker_allowed, validate_broadcast
-from .statistics_policy import LOCAL_DAYS, CLOUD_DAYS
+from .speaker_policy import (
+    SPEAKER_MODEL, MAX_BROADCAST_DEVICES, broadcast_failure, speaker_settings,
+    speaker_allowed, validate_broadcast,
+)
+from .statistics_policy import LOCAL_DAYS, CLOUD_DAYS, CLOUD_ENERGY_MODEL
 
 # Display-only suggestions, never a permission grant.
 MIOT_CATEGORY_SUGGESTIONS = {
@@ -576,6 +579,20 @@ class MiHomeWebAPI:
         if inspect.isawaitable(result):
             await result
 
+    async def _save_config_updates(self, updates: dict[str, Any]) -> None:
+        config = self._config
+        original = {key: deepcopy(config[key]) for key in updates if key in config}
+        config.update(updates)
+        try:
+            await self._persist_config()
+        except (Exception, asyncio.CancelledError):
+            for key in updates:
+                if key in original:
+                    config[key] = original[key]
+                else:
+                    config.pop(key, None)
+            raise
+
     def _config_revision(self, keys: tuple[str, ...]) -> str:
         """为 WebUI 管理的配置生成稳定版本，用于阻止陈旧页面覆盖新设置。"""
 
@@ -765,6 +782,8 @@ class MiHomeWebAPI:
                     "suggested_category": suggested_category,
                     "has_spec_urn": has_spec_urn,
                     "camera_hls_supported": model == CAMERA_HLS_MODEL,
+                    "speaker_broadcast_supported": model == SPEAKER_MODEL,
+                    "cloud_energy_supported": model == CLOUD_ENERGY_MODEL,
                 }
             )
 
@@ -801,6 +820,8 @@ class MiHomeWebAPI:
                     "mappings": mappings,
                     "profile_matched": has_model_profile(model),
                     "camera_hls_supported": model == CAMERA_HLS_MODEL,
+                    "speaker_broadcast_supported": model == SPEAKER_MODEL,
+                    "cloud_energy_supported": model == CLOUD_ENERGY_MODEL,
                     "missing_from_cloud": True,
                     "has_spec_urn": False,
                 }
@@ -1424,26 +1445,12 @@ class MiHomeWebAPI:
 
         async with self._operation_lock:
             self._ensure_revision(expected_revision, _MAPPING_REVISION_KEYS)
-            old_device_raw = self._config.get("device_map", "{}")
-            old_category_raw = self._config.get("device_category_map", "{}")
-            had_control_config = "control_tool" in self._config
-            old_control_config = deepcopy(
-                self._config.get("control_tool", {})
-            )
-            had_speaker_config = "speaker_tool" in self._config
-            old_speaker_config = deepcopy(self._config.get("speaker_tool"))
-            self._config["device_map"] = json.dumps(
-                new_device_map,
-                ensure_ascii=False,
-                indent=2,
-            )
-            self._config["device_category_map"] = json.dumps(
-                persisted_category_map,
-                ensure_ascii=False,
-                indent=2,
-            )
+            updates = {
+                "device_map": json.dumps(new_device_map, ensure_ascii=False, indent=2),
+                "device_category_map": json.dumps(persisted_category_map, ensure_ascii=False, indent=2),
+            }
             if control_allowlist_removed:
-                self._config["control_tool"] = {
+                updates["control_tool"] = {
                     **current_control,
                     "allowed_devices": [
                         alias
@@ -1453,25 +1460,12 @@ class MiHomeWebAPI:
                 }
             if speaker_removed:
                 allowed = [did for did in current_speaker["allowed_devices"] if did not in speaker_removed]
-                self._config["speaker_tool"] = {
+                updates["speaker_tool"] = {
                     "enable": bool(allowed) and current_speaker["enable"],
                     "account": current_speaker["account"] if allowed else "",
                     "allowed_devices": allowed,
                 }
-            try:
-                await self._persist_config()
-            except Exception:
-                if had_speaker_config:
-                    self._config["speaker_tool"] = old_speaker_config
-                else:
-                    self._config.pop("speaker_tool", None)
-                self._config["device_map"] = old_device_raw
-                self._config["device_category_map"] = old_category_raw
-                if had_control_config:
-                    self._config["control_tool"] = old_control_config
-                else:
-                    self._config.pop("control_tool", None)
-                raise
+            await self._save_config_updates(updates)
 
         return json_response(
             {
@@ -1653,20 +1647,15 @@ class MiHomeWebAPI:
                 if len(allowed) >= MAX_BROADCAST_DEVICES:
                     raise WebAPIError("播报白名单已满。")
                 allowed.append(did)
-            had = "speaker_tool" in self._config
-            old = deepcopy(self._config.get("speaker_tool"))
-            self._config["speaker_tool"] = {
+            previous_mapping_revision = self._config_revision(_MAPPING_REVISION_KEYS)
+            await self._save_config_updates({"speaker_tool": {
                 "enable": bool(allowed), "account": account if allowed else "", "allowed_devices": allowed,
-            }
-            try:
-                await self._persist_config()
-            except (Exception, asyncio.CancelledError):
-                if had:
-                    self._config["speaker_tool"] = old
-                else:
-                    self._config.pop("speaker_tool", None)
-                raise
-            return json_response(self._speaker_settings_payload(did))
+            }})
+            return json_response({
+                **self._speaker_settings_payload(did),
+                "previous_mapping_revision": previous_mapping_revision,
+                "mapping_revision": self._config_revision(_MAPPING_REVISION_KEYS),
+            })
 
     async def broadcast_speaker(self):
         data = await self._read_json_body()
@@ -1693,14 +1682,8 @@ class MiHomeWebAPI:
             try:
                 outcome = await self._client.broadcast_text(did, message, alias, authorization_guard=authorized)
             except MiHomeControlError as exc:
-                reason = str(exc)
-                if reason == "speaker_rate_limited":
-                    raise WebAPIError("同一音箱至少间隔 10 秒。", 429) from exc
-                if reason in {"speaker_schema_mismatch", "speaker_unsupported_model"}:
-                    raise WebAPIError("当前型号或规格未通过播报校验，未下发。", 422) from exc
-                if reason == "control_permission_changed":
-                    raise WebAPIError("播报授权已变更，未下发。", 409) from exc
-                raise WebAPIError("播报结果未知，请先核对设备状态。", 502) from exc
+                status, message = broadcast_failure(str(exc))
+                raise WebAPIError(message, status) from exc
         return _sensitive_json_response({"ok": True, "confirmed": bool(outcome), "status": str(outcome)})
 
     async def set_camera_stream(self):
@@ -1881,18 +1864,6 @@ class MiHomeWebAPI:
             )
 
         old_readonly = self._config.get("enable_readonly_tool", False)
-        managed_keys = (
-            "scene_tool",
-            "control_tool",
-            "enable_readonly_tool",
-            "enable_scene_tool",
-            "scene_tool_admin_only",
-        )
-        original_values = {
-            key: deepcopy(self._config[key])
-            for key in managed_keys
-            if key in self._config
-        }
         new_scene = {
             "enable": scene["enable"],
             "admin_only": scene["admin_only"],
@@ -1920,21 +1891,14 @@ class MiHomeWebAPI:
         self._ensure_operation_available()
         async with self._operation_lock:
             self._ensure_revision(expected_revision, _TOOL_REVISION_KEYS)
-            self._config["scene_tool"] = new_scene
-            self._config["control_tool"] = new_control
-            self._config["enable_readonly_tool"] = data["enable_readonly_tool"]
-            # 与旧版隐藏字段保持一致，避免降级后出现权限反转。
-            self._config["enable_scene_tool"] = new_scene["enable"]
-            self._config["scene_tool_admin_only"] = new_scene["admin_only"]
-            try:
-                await self._persist_config()
-            except Exception:
-                for key in managed_keys:
-                    if key in original_values:
-                        self._config[key] = original_values[key]
-                    else:
-                        self._config.pop(key, None)
-                raise
+            await self._save_config_updates({
+                "scene_tool": new_scene,
+                "control_tool": new_control,
+                "enable_readonly_tool": data["enable_readonly_tool"],
+                # 与旧版隐藏字段保持一致，避免降级后出现权限反转。
+                "enable_scene_tool": new_scene["enable"],
+                "scene_tool_admin_only": new_scene["admin_only"],
+            })
 
         return json_response(
             {

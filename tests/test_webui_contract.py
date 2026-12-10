@@ -326,8 +326,12 @@ class WebAPIBehaviorTests(unittest.TestCase):
             "alias": "音箱", "did": "speaker-a", "authorized": True,
             "confirm": True, "revision": api._speaker_revision(),
         })
+        previous_mapping_revision = self.mapping_revision(api)
         result = asyncio.run(api.save_speaker_settings())
         self.assertTrue(result["payload"]["authorized"])
+        self.assertEqual(result["payload"]["previous_mapping_revision"], previous_mapping_revision)
+        self.assertEqual(result["payload"]["mapping_revision"], self.mapping_revision(api))
+        self.assertNotEqual(result["payload"]["mapping_revision"], previous_mapping_revision)
         self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试",
                                   "confirm": True, "revision": api._speaker_revision()})
         result = asyncio.run(api.broadcast_speaker())
@@ -340,6 +344,27 @@ class WebAPIBehaviorTests(unittest.TestCase):
                                   "confirm": True, "revision": api._speaker_revision()})
         denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
         self.assertEqual(denied["status_code"], 403)
+
+    def test_speaker_errors_distinguish_rejection_and_uncertainty(self):
+        api, plugin = self.build_api(
+            {"device_map": {"音箱": "speaker-a"}, "speaker_tool": {
+                "enable": True, "allowed_devices": ["speaker-a"], "account": "a" * 64,
+            }},
+            {"did_to_model": {"speaker-a": "xiaomi.wifispeaker.oh2p"}},
+        )
+        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试",
+                                  "confirm": True, "revision": api._speaker_revision()})
+        for reason, status, message in (
+            ("device_not_found", 404, "未下发"),
+            ("control_permission_changed", 409, "未下发"),
+            ("cloud_rejected:-1", 502, "拒绝"),
+            ("operation_outcome_unknown", 502, "结果未知"),
+        ):
+            with self.subTest(reason=reason):
+                plugin.client.broadcast_text = AsyncMock(side_effect=self.web.MiHomeControlError(reason))
+                response = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
+                self.assertEqual(response["status_code"], status)
+                self.assertIn(message, response["payload"]["error"])
 
     def test_speaker_confirmation_does_not_carry_over_to_a_different_account(self):
         api, plugin = self.build_api(
@@ -1206,6 +1231,48 @@ class WebAPIBehaviorTests(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             asyncio.run(api.save_tool_settings())
         self.assertEqual(dict(plugin.config), original)
+
+    def test_cancelled_mapping_and_tool_saves_restore_values_and_absent_keys(self):
+        original = {
+            "device_map": '{"音箱": "123"}',
+            "control_tool": {"enable": True, "admin_only": True, "allowed_devices": ["音箱"]},
+            "speaker_tool": {"enable": True, "allowed_devices": ["123"], "account": "a" * 64},
+        }
+        for kind in ("mapping", "tool"):
+            with self.subTest(kind=kind):
+                api, plugin = self.build_api(original)
+                if kind == "mapping":
+                    handler = api.save_device_mappings
+                    self.set_request_payload({
+                        "mappings": [], "confirm": True, "revision": self.mapping_revision(api),
+                    })
+                else:
+                    handler = api.save_tool_settings
+                    self.set_request_payload({
+                        "enable_readonly_tool": True,
+                        "scene_tool": {"enable": False, "admin_only": True},
+                        "control_tool": {"enable": False, "admin_only": True, "allowed_devices": []},
+                        "revision": self.tool_revision(api),
+                    })
+
+                async def cancel_during_persistence():
+                    started = asyncio.Event()
+
+                    async def save_config():
+                        started.set()
+                        await asyncio.Future()
+
+                    plugin.config.save_config = save_config
+                    task = asyncio.create_task(handler())
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    self.assertNotEqual(dict(plugin.config), original)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertFalse(api._operation_lock.locked())
+
+                asyncio.run(cancel_during_persistence())
+                self.assertEqual(dict(plugin.config), original)
 
 
 class WebUIStaticContractTests(unittest.TestCase):

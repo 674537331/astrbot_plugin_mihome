@@ -11,6 +11,8 @@ from typing import Dict, Any
 
 from astrbot.api import logger
 
+from ._auth_storage import is_link_or_reparse_point
+
 _CORRUPT_STATE_BACKUP_LIMIT = 5
 _FILE_COMPARE_CHUNK_SIZE = 64 * 1024
 
@@ -33,30 +35,11 @@ class MiHomeDataManager:
         self.auth_storage_is_secure()
 
     @staticmethod
-    def _is_link_or_reparse_point(path: Path) -> bool:
-        if path.is_symlink():
-            return True
-        if os.name != "nt":
-            return False
-        try:
-            attributes = getattr(path.lstat(), "st_file_attributes", 0)
-        except OSError:
-            return False
-        if not isinstance(attributes, int):
-            return False
-        reparse_flag = getattr(
-            stat,
-            "FILE_ATTRIBUTE_REPARSE_POINT",
-            0x0400,
-        )
-        return bool(attributes & reparse_flag)
-
-    @staticmethod
     def _harden_path(path: Path, mode: int, label: str) -> bool:
-        if MiHomeDataManager._is_link_or_reparse_point(path):
-            logger.error(f"[MiHome] {label}不能是链接或重解析点")
-            return False
         try:
+            if is_link_or_reparse_point(path):
+                logger.error(f"[MiHome] {label}不能是链接或重解析点")
+                return False
             path.chmod(mode)
             if os.name != "nt":
                 actual_mode = stat.S_IMODE(path.stat().st_mode)
@@ -74,12 +57,12 @@ class MiHomeDataManager:
     def auth_exists(self) -> bool:
         return (
             self.auth_path.exists()
-            or self._is_link_or_reparse_point(self.auth_path)
+            or is_link_or_reparse_point(self.auth_path)
         )
 
     def harden_auth_file(self) -> bool:
         if (
-            self._is_link_or_reparse_point(self.auth_path)
+            is_link_or_reparse_point(self.auth_path)
             or not self.auth_path.exists()
             or not self.auth_path.is_file()
         ):
@@ -90,7 +73,7 @@ class MiHomeDataManager:
     def auth_storage_is_secure(self) -> bool:
         if not self._harden_path(self.data_dir, 0o700, "插件数据目录"):
             return False
-        if self._is_link_or_reparse_point(self.auth_path):
+        if is_link_or_reparse_point(self.auth_path):
             logger.error("[MiHome] 登录凭证路径不能是链接或重解析点")
             return False
         if self.auth_path.exists():
@@ -133,7 +116,7 @@ class MiHomeDataManager:
             return ok
 
     def _state_storage_is_linked(self) -> bool:
-        return self._is_link_or_reparse_point(self.data_dir) or self._is_link_or_reparse_point(
+        return is_link_or_reparse_point(self.data_dir) or is_link_or_reparse_point(
             self.state_path,
         )
 
@@ -183,8 +166,8 @@ class MiHomeDataManager:
     @staticmethod
     def _files_have_same_content(first: Path, second: Path) -> bool:
         if (
-            MiHomeDataManager._is_link_or_reparse_point(first)
-            or MiHomeDataManager._is_link_or_reparse_point(second)
+            is_link_or_reparse_point(first)
+            or is_link_or_reparse_point(second)
         ):
             return False
         try:

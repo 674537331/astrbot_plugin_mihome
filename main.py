@@ -10,7 +10,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api import logger, AstrBotConfig
 
 from .data_manager import MiHomeDataManager
-from .speaker_policy import speaker_allowed, validate_broadcast
+from .speaker_policy import broadcast_failure, speaker_allowed, validate_broadcast
 from .control_tools import MiHomeControlTools, is_denied_device_action, scene_tool_settings
 from .web_api import MiHomeWebAPI, WebAPIError
 from .mihome_client import (
@@ -1073,7 +1073,7 @@ class MiHomeControlPlugin(Star):
 
         capability_actions = {}
         try:
-            cap = await self.client.get_device_capabilities(did)
+            cap = await self.client.get_device_capabilities(did, include_action_aliases=True)
             for act in cap.get("actions", []):
                 if is_denied_device_action(act):
                     continue
@@ -1117,12 +1117,14 @@ class MiHomeControlPlugin(Star):
                     yield event.plain_result("❌ 云端找不到设备。")
                 elif err in {"cloud_no_response", "operation_outcome_unknown"}:
                     yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
-                elif err == "device_rejected":
+                elif err == "device_rejected" or err.startswith("cloud_rejected:"):
                     yield event.plain_result(
-                        f"❌ 设备拒绝执行该动作。\n💡 提示: 发送 /米家帮助 {alias} 检查动作是否支持。"
+                        f"❌ 云端或设备拒绝执行该动作。\n💡 提示: 发送 /米家帮助 {alias} 检查动作是否支持。"
                     )
                 else:
                     yield event.plain_result("❌ 动作执行失败，请检查设备能力与参数。")
+            except MiHomeSpecError as e:
+                yield event.plain_result(f"❌ 未下发动作。{e}")
             except MiHomeClientError as e:
                 logger.warning(
                     f"[MiHome] 动作执行客户端异常: {type(e).__name__}"
@@ -1164,12 +1166,19 @@ class MiHomeControlPlugin(Star):
                         yield event.plain_result("❌ 云端找不到设备或权限受限。")
                     elif err in {"cloud_no_response", "operation_outcome_unknown"}:
                         yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
-                    elif err == "device_rejected":
+                    elif err == "power_property_unavailable":
                         yield event.plain_result(
-                            f"❌ 设备在线但拒绝了请求。\n💡 提示: 发送 /米家帮助 {alias} 检查指令是否越界。"
+                            "❌ 无法确认唯一的主电源，未下发开关指令。"
+                            "请在米家管理的设备状态页查看能力，再指定要控制的属性键。"
+                        )
+                    elif err == "device_rejected" or err.startswith("cloud_rejected:"):
+                        yield event.plain_result(
+                            f"❌ 云端或设备拒绝了开关请求。\n💡 提示: 发送 /米家帮助 {alias} 检查用法。"
                         )
                     else:
                         yield event.plain_result("❌ 控制失败，请检查设备能力与参数。")
+                except MiHomeSpecError as e:
+                    yield event.plain_result(f"❌ 未下发开关指令。{e}")
                 except MiHomeClientError as e:
                     logger.warning(
                         f"[MiHome] 开关控制客户端异常: {type(e).__name__}"
@@ -1202,12 +1211,14 @@ class MiHomeControlPlugin(Star):
                         yield event.plain_result("❌ 云端找不到设备。")
                     elif err in {"cloud_no_response", "operation_outcome_unknown"}:
                         yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
-                    elif err == "device_rejected":
+                    elif err == "device_rejected" or err.startswith("cloud_rejected:"):
                         yield event.plain_result(
-                            f"❌ 设备拒绝执行该动作。\n💡 提示: 发送 /米家帮助 {alias} 检查动作是否支持。"
+                            f"❌ 云端或设备拒绝执行该动作。\n💡 提示: 发送 /米家帮助 {alias} 检查动作是否支持。"
                         )
                     else:
                         yield event.plain_result("❌ 动作执行失败，请检查设备能力与参数。")
+                except MiHomeSpecError as e:
+                    yield event.plain_result(f"❌ 未下发动作。{e}")
                 except MiHomeClientError as e:
                     logger.warning(
                         f"[MiHome] 动作执行客户端异常: {type(e).__name__}"
@@ -1264,12 +1275,14 @@ class MiHomeControlPlugin(Star):
                 yield event.plain_result("❌ 云端找不到设备。")
             elif err in {"cloud_no_response", "operation_outcome_unknown"}:
                 yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
-            elif err == "device_rejected":
+            elif err == "device_rejected" or err.startswith("cloud_rejected:"):
                 yield event.plain_result(
-                    f"❌ 设备拒绝请求 (可能值越界或为只读属性)。\n💡 提示: 发送 /米家帮助 {alias} 检查正确用法。"
+                    f"❌ 云端或设备拒绝了属性请求。\n💡 提示: 发送 /米家帮助 {alias} 检查正确用法。"
                 )
             else:
                 yield event.plain_result("❌ 设置失败，请检查设备能力与属性值。")
+        except MiHomeSpecError as e:
+            yield event.plain_result(f"❌ 未下发属性请求。{e}")
         except MiHomeClientError as e:
             logger.warning(
                 f"[MiHome] 属性控制客户端异常: {type(e).__name__}"
@@ -1312,13 +1325,9 @@ class MiHomeControlPlugin(Star):
         except MiHomeAuthError:
             return "米家登录失效，请重新授权。"
         except MiHomeControlError as exc:
-            if str(exc) == "speaker_rate_limited":
-                return "播报过于频繁，同一音箱至少间隔 10 秒。"
-            if str(exc) in {"speaker_schema_mismatch", "speaker_unsupported_model"}:
-                return "音箱型号或实时规格未通过校验，未播报。"
-            return "米家云端未确认播报，请检查设备。"
+            return broadcast_failure(str(exc))[1]
         except MiHomeSpecError as exc:
-            return str(exc)
+            return f"播报未下发。{exc}"
         except MiHomeClientError:
             return "播报请求失败或结果未知，请检查设备，不要自动重复发送。"
 
@@ -1329,15 +1338,20 @@ class MiHomeControlPlugin(Star):
         if not self._event_is_admin(event):
             yield event.plain_result("仅 AstrBot 管理员可播报。")
             return
-        try:
-            parts = shlex.split(re.sub(r"^/?米家播报\s*", "", event.message_str.strip()))
-        except ValueError:
-            parts = []
-        alias, remaining = self._match_device_alias(parts, self._parse_device_map())
-        if not alias or not remaining:
+        content = re.sub(r"^/?米家播报(?:\s+|$)", "", event.message_str.strip())
+        matches = [
+            (len(prefix), alias)
+            for alias in self._parse_device_map()
+            for prefix in (alias, f'"{alias}"', f"'{alias}'")
+            if content.startswith(prefix) and content[len(prefix):len(prefix) + 1].isspace()
+        ]
+        longest = max((length for length, _ in matches), default=0)
+        aliases = {alias for length, alias in matches if length == longest}
+        message = content[longest:].strip()
+        if len(aliases) != 1 or not message:
             yield event.plain_result("格式：/米家播报 [设备别名] [文本]")
             return
-        yield event.plain_result(await self._broadcast_by_alias(alias, " ".join(remaining)))
+        yield event.plain_result(await self._broadcast_by_alias(aliases.pop(), message))
 
     @filter.llm_tool(name="broadcast_mihome_text")
     async def broadcast_mihome_text_tool(self, event: AstrMessageEvent, device_alias: str, text: str) -> str:

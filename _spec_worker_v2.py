@@ -12,7 +12,11 @@ from pathlib import Path
 
 import httpx
 
-from _miot_spec_v2 import SPEC_URL, cache_filename, normalize_spec, validate_spec, validate_urn
+if __name__ == "__main__" and sys.flags.safe_path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _auth_storage import is_link_or_reparse_point  # noqa: E402
+from _miot_spec_v2 import SPEC_URL, cache_filename, normalize_spec, validate_spec, validate_urn  # noqa: E402
 
 MAX_SPEC_BYTES = 4 * 1024 * 1024
 SPEC_FETCH_TIMEOUT = 15.0
@@ -39,7 +43,7 @@ def fetch_spec(urn: str, *, client: httpx.Client | None = None) -> dict:
 def write_spec(urn: str, directory: Path, spec: dict) -> Path:
     """Write only into caller-owned temporary directory; never overwrite."""
     urn = validate_urn(urn)
-    if directory.is_symlink() or not directory.is_dir():
+    if is_link_or_reparse_point(directory) or not directory.is_dir():
         raise ValueError("Invalid temporary cache directory")
     validate_spec(spec, urn)
     target = directory / cache_filename(urn)
@@ -64,7 +68,7 @@ def main() -> int:
     try:
         urn = validate_urn(sys.argv[1])
         directory = Path(sys.argv[2])
-        if directory.is_symlink() or not directory.is_dir():
+        if is_link_or_reparse_point(directory) or not directory.is_dir():
             raise ValueError("Invalid temporary cache directory")
         write_spec(urn, directory, fetch_spec(urn))
     except Exception as exc:

@@ -193,13 +193,16 @@ def check_sensitive_artifacts() -> Result:
         for filename in files:
             count += 1
             name = filename.lower()
-            if name in SENSITIVE_FILENAMES or re.fullmatch(r"state\.json\.corrupt-.+|\.state-.*\.tmp", name):
+            if name in SENSITIVE_FILENAMES or re.fullmatch(
+                r"state\.json\.corrupt-.+|\.(?:state|auth)-.*\.tmp|miot-v2-[0-9a-f]{64}\.json",
+                name,
+            ):
                 found.append(relative(Path(root) / filename))
     if found:
         return Result(
             "认证文件",
             "FAIL",
-            f"发现可能包含认证信息的文件：{', '.join(sorted(found))}",
+            f"发现认证信息或运行时残留文件：{', '.join(sorted(found))}",
         )
     return Result("认证文件", "PASS", f"已检查 {count} 个候选文件")
 

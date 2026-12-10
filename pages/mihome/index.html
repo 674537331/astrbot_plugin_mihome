@@ -438,6 +438,7 @@
             <label>时间范围 <select id="device-history-days"><option value="1">最近 1 天</option></select></label>
           </div>
           <button class="button button-secondary" id="device-history-load" type="button">读取历史</button>
+          <p id="device-history-message" class="extra-note" role="status"></p>
           <div id="device-history-results"></div>
         </section>
         <section class="device-extra" id="speaker-panel" aria-labelledby="speaker-title" hidden>
@@ -448,7 +449,7 @@
             <button class="button button-ghost" id="speaker-authorize" type="button" disabled>授权独立播报</button>
           </div>
           <label class="speaker-input-label">播报内容
-            <textarea id="speaker-text" maxlength="500" rows="3" autocomplete="off" placeholder="输入单行纯文本"></textarea>
+            <textarea id="speaker-text" maxlength="1000" rows="3" autocomplete="off" placeholder="输入单行纯文本"></textarea>
           </label>
           <button class="button button-primary" id="speaker-send" type="button" disabled>确认播报</button>
           <p id="speaker-result" class="extra-note" role="status"></p>

@@ -10,7 +10,7 @@ import sys
 import time
 import types
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 import pytest
 
@@ -45,6 +45,7 @@ async def exercise_runtime(scratch):
     client_module = importlib.import_module(f"{package.__name__}.mihome_client")
     tools = importlib.import_module(f"{package.__name__}.control_tools")
     storage = importlib.import_module(f"{package.__name__}._auth_storage")
+    main = importlib.import_module(f"{package.__name__}.main")
 
     # The old config is read by the real host before the plugin resolves it.
     schema = json.loads((ROOT / "_conf_schema.json").read_bytes())
@@ -74,9 +75,47 @@ async def exercise_runtime(scratch):
     assert json.loads(auth_path.read_bytes())["userId"] == "1"
     assert client.account_fingerprint() == account
 
+    # Drive the pinned SDK's refresh flow without sending account requests.
+    api = client.api
+    api._available_cache = False
+    api._available_cache_time = int(time.time())
+    old_session = api.session
+    location = "https://example.invalid/refresh"
+    calls = []
+
+    def refresh_request(session, url, *, timeout, headers=None):
+        calls.append(url)
+        assert timeout == client_module.HTTP_REQUEST_TIMEOUT
+        if url == api.service_login_url:
+            assert "deviceId=" in headers["Cookie"] and "pass_o=" in headers["Cookie"]
+            response = {"code": 0, "location": location, "ssecurity": "refreshed"}
+            return types.SimpleNamespace(status_code=200, text=json.dumps(response))
+        assert url == location and session is old_session
+        session.cookies.set("serviceToken", "refreshed-token")
+        return types.SimpleNamespace(status_code=200, text="ok")
+
+    with patch.object(client_module.requests.Session, "get", autospec=True, side_effect=refresh_request), \
+            patch.object(old_session, "close", wraps=old_session.close) as close:
+        assert api._refresh_token()["ssecurity"] == "refreshed"
+        close.assert_called_once()
+    assert calls == [api.service_login_url, location]
+    assert api.session is not old_session and api.session._astrbot_timeout_configured
+    assert json.loads(auth_path.read_bytes())["serviceToken"] == "refreshed-token"
+    assert client.account_fingerprint() == account
+
+    plugin = object.__new__(main.MiHomeControlPlugin)
+    plugin.config = {"device_map": {"客厅": "one", "客厅 音箱": "two"}}
+    plugin._event_is_admin = lambda event: True
+    plugin._broadcast_by_alias = AsyncMock(return_value="播报结果")
+    for argument in ("客厅 音箱", '"客厅 音箱"'):
+        message = """It's 8pm.  Quote: "tonight"""
+        event = types.SimpleNamespace(message_str=f"/米家播报 {argument} {message}", plain_result=str)
+        assert [result async for result in plugin.mihome_broadcast(event)] == ["播报结果"]
+        plugin._broadcast_by_alias.assert_awaited_with("客厅 音箱", message)
+
     devices = []
     for did, model, fixture in (
-        ("plug", "cuco.plug.v3", "cuco-plug-v3.json"),
+        ("101", "cuco.plug.v3", "cuco-plug-v3.json"),
         ("speaker", "xiaomi.wifispeaker.oh2p", "xiaomi-oh2p.json"),
         ("energy", "lumi.acpartner.mcn04", "lumi-mcn04.json"),
     ):
@@ -87,13 +126,14 @@ async def exercise_runtime(scratch):
         devices.append({"did": did, "model": model, "spec_type": urn})
     client.api.get_devices_list = lambda: devices
     requests = []
+    property_reply = {"did": 101, "value": True}
 
     def cloud_request(uri, payload):
         requests.append((uri, payload))
         if uri == "/miotspec/prop/set":
             return [{**payload["params"][0], "code": 1}]
         if uri == "/miotspec/prop/get":
-            return [{**item, "code": 0, "value": True} for item in payload["params"]]
+            return [{**item, "code": 0, **property_reply} for item in payload["params"]]
         if uri == "/miotspec/action":
             return {**payload["params"], "code": 0}
         if uri == "/v2/user/statistics":
@@ -101,13 +141,27 @@ async def exercise_runtime(scratch):
         raise AssertionError(uri)
 
     client.api._request = cloud_request
-    outcome = await client.control_power("plug", True, "插座")
+    outcome = await client.control_power("101", True, "插座")
     assert outcome is client_module.ControlOutcome.ACCEPTED
     assert states["last_control_status"] == "gateway_accepted"
-    assert requests[-1][1]["params"][0] == {"did": "plug", "siid": 2, "piid": 1, "value": True}
+    assert requests[-1][1]["params"][0] == {"did": "101", "siid": 2, "piid": 1, "value": True}
 
-    assert (await client.get_device_props("plug", ["on"]))["readable"] == {"on": "True"}
-    assert (await client.get_status_snapshot("plug"))["states"] == {"on": "True"}
+    assert (await client.get_device_props("101", ["on"]))["readable"] == {"on": "True"}
+    assert (await client.get_status_snapshot("101"))["states"] == {"on": "True"}
+    assert await client.verify_property_state("101", "on", True, expected_model="cuco.plug.v3") == "matched"
+    property_reply["piid"] = True
+    assert await client.verify_property_state("101", "on", True, expected_model="cuco.plug.v3") == "unavailable"
+    property_reply.clear()
+    property_reply.update(did="101", value=False)
+    assert await client.verify_property_state("101", "on", True, expected_model="cuco.plug.v3") == "different"
+    property_reply["value"] = None
+    assert await client.verify_property_state("101", "on", True, expected_model="cuco.plug.v3") == "unavailable"
+
+    capabilities = await client.get_device_capabilities("101")
+    assert "on_2" in capabilities["writable"] and "switch_on" not in capabilities["all_props"]
+    assert "on_13" in capabilities["writable"] and "indicator_light_on" not in capabilities["all_props"]
+    all_actions = await client.get_device_capabilities("101", include_action_aliases=True)
+    assert set(capabilities["actions"]) < set(all_actions["actions"])
 
     assert (await client.broadcast_text("speaker", "测试播报")) is client_module.ControlOutcome.CONFIRMED
     assert requests[-1] == ("/miotspec/action", {"params": {"did": "speaker", "siid": 7, "aiid": 3, "in": ["测试播报"]}})

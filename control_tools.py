@@ -34,6 +34,7 @@ from .device_profiles import (
     resolve_effective_category,
 )
 from ._miot_spec_v2 import denied_action_name
+from .speaker_policy import broadcast_failure
 from .mihome_client import (
     ControlOutcome,
     MiHomeAuthError,
@@ -568,14 +569,20 @@ class MiHomeControlTools:
                 return "该设备的控制授权或别名绑定已变更。"
             if reason == "operation_outcome_unknown":
                 return "派发后结果未知。请核对设备状态，再决定是否重新操作。"
+            if reason == "cloud_no_response":
+                return "米家云端没有返回有效数据，结果未知。请先核对设备状态。"
             if reason in {"action_requires_parameters", "action_signature_mismatch"}:
                 return "当前设备动作规格要求匹配的输入参数。"
+            if reason == "duplicate_property_identity":
+                return "同一批次中的属性名指向同一个设备属性，请保留一项。"
+            if reason in {"speaker_rate_limited", "speaker_schema_mismatch", "speaker_unsupported_model"}:
+                return broadcast_failure(reason)[1]
+            if reason == "cross_device_action_denied":
+                return "该动作涉及跨设备指令，未下发。"
             if reason == "device_not_found":
                 return "米家云端找不到该设备。"
             if reason == "device_directory_error":
                 return "米家设备列表响应异常，请稍后重新同步。"
-            if reason == "cloud_no_response":
-                return "米家云端没有返回有效数据，请稍后重试。"
             if reason.startswith("cloud_rejected:"):
                 return "米家云端或设备拒绝了这项操作。"
             if reason.startswith("action_not_found:"):

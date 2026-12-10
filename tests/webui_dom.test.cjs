@@ -25,9 +25,10 @@ async function openPage(t, api = {}) {
     ready: async () => ({}),
     apiGet: async (endpoint, params) => {
       if (endpoint === "devices") {
-        return { ok: true, revision: "revision", devices: [
+        return { ok: true, revision: "revision", devices: api.devices || [
           { did: "one", name: "未绑定温度计", online: false, suggested_category: "温湿度计类别" },
           { did: "two", name: "已绑定插座", online: true, model: "lumi.acpartner.mcn04",
+            cloud_energy_supported: true,
             suggested_category: "插座类别", mappings: [
               { alias: "旧主别名", category: "无类别" }, { alias: "旧次别名", category: "插座类别" },
             ] },
@@ -108,9 +109,107 @@ test("a pending history request cannot replace a newly selected source", async (
   await tick();
   find("#device-history-load").click();
   const source = find("#device-history-source");
+  assert.equal(source.querySelector('option[value="cloud"]').disabled, false);
   source.value = "cloud";
   source.dispatchEvent(new window.Event("change"));
   finish({ source: "observed", points: [{ timestamp: 1796930000, values: { electric_power: "3 W" } }] });
   await tick();
   assert.equal(find("#device-history-results").textContent, "");
+});
+
+test("secondary aliases participate in search, mapped filters and bulk suggestions", async (t) => {
+  const { find, window } = await openPage(t);
+  const input = find('[data-device-alias="two"]');
+  input.value = "";
+  input.dispatchEvent(new window.Event("input", { bubbles: true }));
+  const search = find("#device-search");
+  search.value = "旧次别名";
+  search.dispatchEvent(new window.Event("input"));
+  const filter = find("#device-filter");
+  filter.value = "mapped";
+  filter.dispatchEvent(new window.Event("change"));
+  assert.equal(find("[data-did]").dataset.did, "two");
+  find("#suggest-mappings").click();
+  assert.equal(find('[data-device-alias="two"]').value, "");
+  assert.equal(find('[data-view-device-status="two"]').disabled, false);
+  filter.value = "unmapped";
+  filter.dispatchEvent(new window.Event("change"));
+  assert.equal(find("#device-list [data-did]"), null);
+});
+
+const speaker = {
+  did: "speaker", name: "测试音箱", speaker_broadcast_supported: true,
+  mappings: [{ alias: "原别名", category: "音箱类别" }],
+};
+
+for (const previous of ["revision", "external-revision"]) {
+  test("apply speaker save revision only to a matching device mapping: " + previous, async (t) => {
+    let preview;
+    const { find, window } = await openPage(t, {
+      devices: [speaker],
+      get: async (endpoint) => endpoint === "devices/speaker/settings"
+        ? { ok: true, supported: true, account_ready: true, authorized: false, revision: "speaker-old" }
+        : { ok: true, text: "音量 50" },
+      post: async (endpoint, payload) => {
+        if (endpoint === "devices/speaker/settings") {
+          return {
+            ok: true, supported: true, account_ready: true, authorized: true, revision: "speaker-new",
+            previous_mapping_revision: previous, mapping_revision: "new-mapping",
+          };
+        }
+        assert.equal(endpoint, "devices/mappings");
+        preview = payload;
+        return { ok: true, revision: payload.revision };
+      },
+    });
+    const alias = find('[data-device-alias="speaker"]');
+    alias.value = "未保存的新别名";
+    alias.dispatchEvent(new window.Event("input", { bubbles: true }));
+    find('[data-view-device-status="speaker"]').click();
+    await tick();
+    assert.equal(find("#speaker-panel").hidden, false);
+    find("#speaker-settings-load").click();
+    await tick();
+    find("#speaker-authorize").click();
+    find("#dialog-confirm").click();
+    await tick();
+    assert.equal(find("#speaker-authorize").textContent, "撤销播报授权");
+    find(".device-drawer [data-close-device-detail]").click();
+    find("#save-device-mappings").click();
+    await tick();
+    assert.equal(preview.revision, previous === "revision" ? "new-mapping" : "revision");
+    assert.equal(preview.mappings[0].alias, "未保存的新别名");
+    find("#dialog-cancel").click();
+  });
+}
+
+test("speaker validation and cloud errors appear near the send button", async (t) => {
+  let sends = 0;
+  const { find } = await openPage(t, {
+    devices: [speaker],
+    get: async (endpoint) => endpoint === "devices/speaker/settings"
+      ? { ok: true, supported: true, account_ready: true, authorized: true, revision: "speaker" }
+      : { ok: true, text: "音量 50" },
+    post: async (endpoint) => {
+      assert.equal(endpoint, "devices/speaker/broadcast");
+      sends += 1;
+      return { ok: false, error: "同一音箱至少间隔 10 秒。" };
+    },
+  });
+  find('[data-view-device-status="speaker"]').click();
+  await tick();
+  find("#speaker-settings-load").click();
+  await tick();
+  find("#speaker-text").value = "第一行\n第二行";
+  find("#speaker-send").click();
+  await tick();
+  assert.match(find("#speaker-result").textContent, /单行纯文本/);
+  assert.equal(sends, 0);
+  find("#speaker-text").value = "It's 8pm";
+  find("#speaker-send").click();
+  find("#dialog-confirm").click();
+  await tick();
+  assert.match(find("#speaker-result").textContent, /10 秒/);
+  assert.equal(find("#device-extra-message").textContent, "");
+  assert.equal(sends, 1);
 });

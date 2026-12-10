@@ -8,15 +8,22 @@ import time
 from pathlib import Path
 
 
+def is_link_or_reparse_point(path: Path) -> bool:
+    """Inspect the directory entry without following symlinks or Windows junctions."""
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return False
+    return stat.S_ISLNK(info.st_mode) or bool(
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def save_auth_data(api) -> None:
     """SDK instance hook. Publish a complete private file or keep the old one."""
     path = Path(api.auth_data_path)
     for target in (path.parent, path):
-        try:
-            info = target.lstat()
-        except FileNotFoundError:
-            continue
-        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x0400:
+        if is_link_or_reparse_point(target):
             raise PermissionError("认证路径不能是链接或重解析点")
     if not path.parent.is_dir() or (path.exists() and not path.is_file()):
         raise PermissionError("认证路径类型异常")

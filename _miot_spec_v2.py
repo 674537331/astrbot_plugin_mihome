@@ -293,27 +293,28 @@ def denied_action_name(action: Any) -> bool:
 
 
 # v8.2.1 keys whose unqualified names must not follow the server's member order.
-# Each binding was checked against the legacy model and the listed official URNs.
+# A revision may reuse a binding only within the same device type and model,
+# with the same service, property, IDs, format and required access.
 _LEGACY_PROPERTIES = {
-    "cuco.plug.v3": ("outlet:0000A002:cuco-v3", (1, 2), (
+    "cuco.plug.v3": ("outlet:0000A002:cuco-v3", (
         ("on", "switch", "on", 2, 1, "bool", "rw"),
     )),
-    "viomi.aircondition.y71": ("air-conditioner:0000A004:viomi-y71", (1,), (
+    "viomi.aircondition.y71": ("air-conditioner:0000A004:viomi-y71", (
         ("on", "air-conditioner", "on", 2, 1, "bool", "rw"),
     )),
-    "xiaomi.router.r4av2": ("router:0000A036:xiaomi-r4av2", (1,), (
+    "xiaomi.router.r4av2": ("router:0000A036:xiaomi-r4av2", (
         ("wifi-ssid", "wifi", "wifi-ssid", 3, 1, "string", "r"),
         ("encrypted-strength", "wifi", "encrypted-strength", 3, 5, "uint8", "r"),
         ("signal-strength", "wifi", "signal-strength", 3, 6, "uint8", "r"),
         ("wifi-channel", "wifi", "wifi-channel", 3, 7, "uint8", "r"),
         ("wifi-bandwidth", "wifi", "wifi-bandwidth", 3, 8, "uint8", "r"),
     )),
-    "xiaomi.vacuum.ov21cn": ("vacuum:0000A006:xiaomi-ov21cn", (1, 2), (
+    "xiaomi.vacuum.ov21cn": ("vacuum:0000A006:xiaomi-ov21cn", (
         ("detergent-self-delivery", "vacuum", "detergent-self-delivery", 2, 59, "bool", "rw"),
         ("brush-life-level", "brush-cleaner", "brush-life-level", 12, 1, "uint8", "r"),
         ("brush-left-time", "brush-cleaner", "brush-left-time", 12, 2, "uint16", "r"),
     )),
-    "xiaomi.wifispeaker.oh2p": ("speaker:0000A015:xiaomi-oh2p", (1, 2), (
+    "xiaomi.wifispeaker.oh2p": ("speaker:0000A015:xiaomi-oh2p", (
         ("mute", "speaker", "mute", 2, 2, "bool", "rw"),
         ("microphone-mute", "microphone", "mute", 4, 1, "bool", "rw"),
     )),
@@ -325,8 +326,8 @@ def verified_legacy_properties(model: str, urn: str, rows: list[dict]) -> dict[s
     profile = _LEGACY_PROPERTIES.get(model)
     if profile is None:
         return {}
-    device_urn, revisions, bindings = profile
-    supported = urn in {f"urn:miot-spec-v2:device:{device_urn}:{revision}" for revision in revisions}
+    device_urn, bindings = profile
+    supported = urn.startswith(f"urn:miot-spec-v2:device:{device_urn}:")
     aliases: dict[str, str | None] = {}
     for alias, service, short, siid, piid, fmt, access in bindings:
         aliases[alias] = None
@@ -340,3 +341,25 @@ def verified_legacy_properties(model: str, urn: str, rows: list[dict]) -> dict[s
                 and row["format"] == fmt and all(mode in row["rw"] for mode in access)):
             aliases[alias] = row["name"]
     return aliases
+
+
+def primary_power_property(model: str, urn: str, rows: list[dict]) -> str | None:
+    """Find one standard main power switch for the administrator's shortcut."""
+    legacy = verified_legacy_properties(model, urn, rows)
+    if "on" in legacy:
+        return legacy["on"]
+
+    kind = device_type(urn)
+    main_services = {
+        "outlet": {"outlet", "switch"},
+        "air-condition-outlet": {"air-conditioner"},
+        "camera": {"camera-control"},
+    }.get(kind, {kind})
+    candidates = [
+        row["name"] for row in rows
+        if row["service"] in main_services
+        and row["service_urn"].startswith("urn:miot-spec-v2:service:")
+        and row["type_urn"].split(":")[1:5] == ["miot-spec-v2", "property", "on", "00000006"]
+        and row["format"] == "bool" and "w" in row["rw"]
+    ]
+    return candidates[0] if len(candidates) == 1 else None

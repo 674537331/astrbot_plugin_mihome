@@ -50,7 +50,7 @@ except (ImportError, OSError) as exc:
     raise
 
 from ._upstream_logs import silence_mijiaapi_logs
-from ._auth_storage import save_auth_data
+from ._auth_storage import is_link_or_reparse_point, save_auth_data
 
 # 固定版本的导入不执行业务请求；在创建实例前静默其原文日志，防止
 # DEBUG 的令牌/请求体及 WARNING 的设备标识/控制值进入日志。
@@ -81,7 +81,8 @@ from .statistics_policy import (  # noqa: E402
 )
 from ._miot_spec_v2 import (  # noqa: E402
     SpecError, cache_filename as miot_cache_filename, service_qualified_aliases, validate_urn,
-    denied_action_name, integer_bounds, validate_spec, verified_legacy_properties,
+    denied_action_name, integer_bounds, primary_power_property, validate_spec,
+    verified_legacy_properties,
 )
 
 LOGIN_IDLE = "idle"
@@ -588,6 +589,19 @@ class MiHomeClient:
         return False, False
 
     @staticmethod
+    def _matches_control_target(item: dict, method: dict) -> bool:
+        for key in ("did", "siid", "piid", "aiid"):
+            if key not in item:
+                continue
+            echoed = item[key]
+            if key == "did" and type(echoed) in (str, int):
+                echoed = str(echoed)
+            expected = method.get(key)
+            if expected is None or type(echoed) is not type(expected) or echoed != expected:
+                return False
+        return True
+
+    @staticmethod
     def _control_outcome(response: Any, method: dict) -> ControlOutcome:
         """Check a single result and any target identifiers returned by the SDK."""
         def parse_code(item: dict) -> int | None:
@@ -598,21 +612,9 @@ class MiHomeClient:
                 return int(code)
             return None
 
-        def matches_target(item: dict) -> bool:
-            for key in ("did", "siid", "piid", "aiid"):
-                if key not in item:
-                    continue
-                echoed = item[key]
-                if key == "did" and type(echoed) in (str, int):
-                    echoed = str(echoed)
-                expected = method.get(key)
-                if expected is None or type(echoed) is not type(expected) or echoed != expected:
-                    return False
-            return True
-
         envelope_code = None
         if isinstance(response, dict) and "result" in response:
-            if not matches_target(response):
+            if not MiHomeClient._matches_control_target(response, method):
                 return ControlOutcome.UNKNOWN
             envelope_code = parse_code(response)
             if "code" in response and envelope_code is None:
@@ -622,7 +624,7 @@ class MiHomeClient:
             response = response["result"]
         if isinstance(response, list):
             response = response[0] if len(response) == 1 else None
-        if not isinstance(response, dict) or not matches_target(response):
+        if not isinstance(response, dict) or not MiHomeClient._matches_control_target(response, method):
             return ControlOutcome.UNKNOWN
         code = parse_code(response)
         if code is None:
@@ -821,6 +823,9 @@ class MiHomeClient:
             "celsius": "°C",
             "lux": " lux",
             "rpm": " rpm",
+            "watt": " W",
+            "kelvin": " K",
+            "arcdegrees": "°",
             "minutes": " 分钟",
             "days": " 天",
             "hours": " 小时",
@@ -856,7 +861,7 @@ class MiHomeClient:
 
     @staticmethod
     def _read_spec_v2_cache(path: Path, urn: str) -> Optional[Dict[str, Any]]:
-        if path.is_symlink() or (path.exists() and not path.is_file()):
+        if is_link_or_reparse_point(path) or (path.exists() and not path.is_file()):
             raise MiHomeSpecError("设备规格缓存路径类型异常")
         try:
             stat = path.stat()
@@ -872,14 +877,16 @@ class MiHomeClient:
 
     @staticmethod
     def _prune_spec_cache(directory: Path, current: Path) -> None:
+        if is_link_or_reparse_point(directory):
+            return
         entries = []
         for path in directory.glob("miot-v2-*.json"):
-            if (path.is_symlink() or not path.is_file()
-                    or re.fullmatch(r"miot-v2-[0-9a-f]{64}\.json", path.name) is None):
+            if re.fullmatch(r"miot-v2-[0-9a-f]{64}\.json", path.name) is None:
                 continue
             try:
-                stat = path.stat()
-                entries.append((path, stat.st_mtime, stat.st_size))
+                if not is_link_or_reparse_point(path) and path.is_file():
+                    stat = path.stat()
+                    entries.append((path, stat.st_mtime, stat.st_size))
             except OSError:
                 continue
         entries.sort(key=lambda entry: (entry[0] != current, -entry[1]))
@@ -904,11 +911,11 @@ class MiHomeClient:
         except SpecError as exc:
             raise MiHomeSpecError("设备规格 URN 无效，请重新同步云端设备") from exc
         cache_dir = Path(self.data_manager.get_auth_path()).parent
-        if cache_dir.is_symlink() or not cache_dir.is_dir():
+        if is_link_or_reparse_point(cache_dir) or not cache_dir.is_dir():
             raise MiHomeSpecError("设备规格缓存目录类型异常")
         filename = miot_cache_filename(urn)
         cache_path = cache_dir / filename
-        if cache_path.is_symlink() or (cache_path.exists() and not cache_path.is_file()):
+        if is_link_or_reparse_point(cache_path) or (cache_path.exists() and not cache_path.is_file()):
             raise MiHomeSpecError("设备规格缓存路径类型异常")
 
         memory = getattr(self, "_spec_memory", None)
@@ -1752,8 +1759,20 @@ class MiHomeClient:
         except Exception as e:
             self._handle_scene_exception(e, scene_name or scene_id)
 
+    @staticmethod
+    def _canonical_members(device: Any, field: str, lookup: dict):
+        rows = getattr(device, "_miot_spec_metadata", {}).get(field)
+        if rows is None:
+            yield from lookup.items()
+            return
+        for row in rows:
+            member = lookup.get(row["name"])
+            if member is not None and member.method == row["method"]:
+                yield row["name"], member
+
     async def get_device_capabilities(
         self, did: str, *, include_metadata: bool = False, refresh: bool = False,
+        include_action_aliases: bool = False,
     ) -> Dict[str, Any]:
         self._check_idle()
         self._check_api()
@@ -1794,7 +1813,7 @@ class MiHomeClient:
                 readable = []
                 actions = []
 
-                for raw_k, p_info in prop_list.items():
+                for raw_k, p_info in self._canonical_members(device, "properties", prop_list):
                     norm_k = self._normalize_key(raw_k)
                     if norm_k not in all_props:
                         all_props.append(norm_k)
@@ -1807,7 +1826,9 @@ class MiHomeClient:
                     if is_readable and norm_k not in readable:
                         readable.append(norm_k)
 
-                for raw_k in action_list.keys():
+                action_members = (action_list.items() if include_action_aliases
+                                  else self._canonical_members(device, "actions", action_list))
+                for raw_k, _ in action_members:
                     raw_action = str(raw_k).strip()
                     if raw_action and raw_action not in actions:
                         actions.append(raw_action)
@@ -2091,7 +2112,7 @@ class MiHomeClient:
                 ]
 
                 seen_writable = set()
-                for raw_k, p_info in prop_list.items():
+                for raw_k, p_info in self._canonical_members(device, "properties", prop_list):
                     norm_k = self._normalize_key(raw_k)
                     if any(bw in norm_k for bw in exclude_kws):
                         continue
@@ -2237,7 +2258,7 @@ class MiHomeClient:
         is_on: bool,
         device_name: str = "",
     ) -> ControlOutcome:
-        return await self.set_property(did, "on", is_on, device_name)
+        return await self.set_property(did, None, is_on, device_name)
 
     @staticmethod
     def _check_expected_device(device: Any, expected_model: str | None) -> None:
@@ -2304,8 +2325,8 @@ class MiHomeClient:
             items = response if isinstance(response, list) else [response]
             matches = [item for item in items if isinstance(item, dict)
                        and type(item.get("code")) is int and item["code"] == 0
-                       and all(item.get(k) == v for k, v in method.items()) and "value" in item]
-            if len(matches) != 1:
+                       and method.keys() <= item.keys() and self._matches_control_target(item, method)]
+            if len(matches) != 1 or matches[0].get("value") is None:
                 return "unavailable"
             actual = matches[0]["value"]
             if type(expected) is bool or type(actual) is bool:
@@ -2317,19 +2338,20 @@ class MiHomeClient:
     async def set_property(
         self,
         did: str,
-        prop: str,
+        prop: str | None,
         value: Any,
         device_name: str = "",
         *, expected_model: str | None = None, authorization_guard=None,
         prepared: PreparedProperty | None = None,
     ) -> ControlOutcome:
+        """Write a verified property, or resolve the main power property inside the API lock."""
         self._check_idle()
         self._check_api()
         try:
             async with self._api_operation():
                 logger.info(
                     f"[MiHome] 执行属性控制: {device_name or '未命名设备'}"
-                    f" -> property={prop}"
+                    f" -> property={prop or '主电源'}"
                 )
                 device = await self._run_sync_call(
                     self._prepare_device_sync,
@@ -2338,6 +2360,11 @@ class MiHomeClient:
                     operation="准备属性控制",
                 )
                 self._check_expected_device(device, expected_model)
+                if prop is None:
+                    spec = device._miot_spec_metadata
+                    prop = primary_power_property(device.model, device.spec_type, spec["properties"])
+                    if prop is None or prop not in device.prop_list:
+                        raise MiHomeControlError("power_property_unavailable")
                 method = self._verified_property_method(
                     device,
                     did,
@@ -2426,7 +2453,8 @@ class MiHomeClient:
                 if is_broadcast:
                     verified = self._verified_broadcast_method(device, did)
                     if (method != verified or len(in_params) != 1
-                            or not isinstance(in_params[0], dict) or in_params[0].get("piid") != 1):
+                            or not isinstance(in_params[0], dict) or set(in_params[0]) != {"piid", "value"}
+                            or type(in_params[0]["piid"]) is not int or in_params[0]["piid"] != 1):
                         raise MiHomeControlError("speaker_schema_mismatch")
                     message = validate_broadcast(in_params[0].get("value"))
                     self._reserve_broadcast(did)
@@ -2442,8 +2470,9 @@ class MiHomeClient:
                               if prop.method["siid"] == method["siid"]}
                     if any(piid not in inputs for piid in expected):
                         raise MiHomeControlError("action_signature_mismatch")
+                    # The SDK forwards the MIoT request. The input spec gives the positional order.
                     method["in"] = [
-                        {"piid": item["piid"], "value": self._coerce_property_value(inputs[item["piid"]], item["value"])}
+                        self._coerce_property_value(inputs[item["piid"]], item["value"])
                         for item in in_params
                     ]
                 outcome, _ = await self._send_control(

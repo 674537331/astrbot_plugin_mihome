@@ -1,5 +1,6 @@
 """Regression tests for the staged MIoT v2 adapter (offline fixtures)."""
 import importlib.util
+import json
 import unittest
 from pathlib import Path
 
@@ -11,8 +12,8 @@ URN = "urn:miot-spec-v2:device:light:0000A001:yeelink-lamp4:1"
 ALT = URN + ":vendor"
 
 
-def member(kind, name, iid, **extra):
-    return {"type": f"urn:miot-spec-v2:{kind}:{name}:00000001:1", "iid": iid,
+def member(kind, name, iid, type_id="00000001", **extra):
+    return {"type": f"urn:miot-spec-v2:{kind}:{name}:{type_id}:1", "iid": iid,
             "description": name, **extra}
 
 
@@ -20,12 +21,12 @@ def fixture():
     return {"type": URN, "description": "Light", "services": [
         member("service", "device-information", 1),
         member("service", "light", 2, properties=[
-            member("property", "on", 1, format="bool", access=["read", "write"]),
+            member("property", "on", 1, "00000006", format="bool", access=["read", "write"]),
             member("property", "brightness", 2, format="uint8", access=["read", "write"],
                    unit="percentage", **{"value-range": [1, 100, 1]}),
         ], actions=[member("action", "toggle", 1, **{"in": [], "out": []})]),
         member("service", "indicator-light", 3, properties=[
-            member("property", "on", 1, format="bool", access=["read", "write"]),
+            member("property", "on", 1, "00000006", format="bool", access=["read", "write"]),
         ]),
     ]}
 
@@ -72,6 +73,32 @@ class MiotV2Tests(unittest.TestCase):
         self.assertEqual(aliases["light-on"], "on-2")
         self.assertEqual(aliases["indicator-light-on"], "on-3")
         self.assertNotIn("on", aliases)
+
+    def test_power_shortcut_requires_one_standard_main_service(self):
+        document = fixture()
+        def primary():
+            rows = adapter.normalize_spec(URN, document)["properties"]
+            return adapter.primary_power_property("yeelink.light.lamp4", URN, rows)
+
+        self.assertEqual(primary(), "on-2")
+        document["services"][2]["type"] = document["services"][1]["type"]
+        self.assertIsNone(primary())
+        document["services"].pop(1)
+        document["services"][1]["type"] = "urn:miot-spec-v2:service:indicator-light:00007803:1"
+        self.assertIsNone(primary())
+
+    def test_new_revision_reuses_only_verified_legacy_binding(self):
+        fixture_path = ROOT / "tests" / "fixtures" / "miot-v2" / "cuco-plug-v3.json"
+        document = json.loads(fixture_path.read_bytes())
+        urn = document["type"] = "urn:miot-spec-v2:device:outlet:0000A002:cuco-v3:3:variant"
+        rows = adapter.normalize_spec(urn, document)["properties"]
+        self.assertEqual(adapter.verified_legacy_properties("cuco.plug.v3", urn, rows), {"on": "on-2"})
+        wrong_family = urn.replace("cuco-v3", "cuco-other")
+        self.assertEqual(adapter.verified_legacy_properties("cuco.plug.v3", wrong_family, rows), {"on": None})
+        for key, value in (("method", {"siid": 2, "piid": 17}), ("rw", "r"), ("format", "uint8")):
+            with self.subTest(changed=key):
+                changed = [{**row, key: value} if row["name"] == "on-2" else row for row in rows]
+                self.assertIsNone(adapter.primary_power_property("cuco.plug.v3", urn, changed))
 
     def test_duplicate_ids_are_rejected(self):
         document = fixture()

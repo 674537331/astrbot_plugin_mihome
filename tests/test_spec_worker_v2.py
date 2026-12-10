@@ -1,6 +1,8 @@
 """Offline worker tests; never contact a real Xiaomi account or cloud."""
 import importlib.util
 import json
+import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -20,6 +22,21 @@ DOCUMENT = {"type": URN, "description": "Light", "services": []}
 
 
 class MiotV2WorkerTests(unittest.TestCase):
+    def test_safe_path_workers_load_siblings_without_network(self):
+        with tempfile.TemporaryDirectory() as cwd:
+            for script, status, message in (
+                ("_spec_worker_v2.py", 2, "invalid argument count"),
+                ("_login_worker.py", 1, "未指定 auth.json 路径"),
+            ):
+                with self.subTest(script=script):
+                    result = subprocess.run(
+                        [sys.executable, str(ROOT / script)], cwd=cwd,
+                        env={**os.environ, "PYTHONSAFEPATH": "1", "PYTHONPATH": ""},
+                        capture_output=True, text=True, encoding="utf-8", timeout=10,
+                    )
+                    self.assertEqual(result.returncode, status, result.stderr)
+                    self.assertIn(message, result.stdout)
+
     def test_fixed_host_and_exact_query(self):
         def handler(request):
             self.assertEqual(request.url.host, "miot-spec.org")
