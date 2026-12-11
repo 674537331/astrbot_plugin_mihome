@@ -6,10 +6,13 @@ import stat
 import tempfile
 import threading
 import time
+from copy import deepcopy
 from pathlib import Path
 from typing import Dict, Any
 
 from astrbot.api import logger
+
+from ._auth_storage import is_link_or_reparse_point
 
 _CORRUPT_STATE_BACKUP_LIMIT = 5
 _FILE_COMPARE_CHUNK_SIZE = 64 * 1024
@@ -30,33 +33,15 @@ class MiHomeDataManager:
         self.state_path = self.data_dir / "state.json"
         self._state_lock = threading.RLock()
         self._state_corrupt = False
+        self._state_cache: tuple[tuple[int, ...], Dict[str, Any]] | None = None
         self.auth_storage_is_secure()
 
     @staticmethod
-    def _is_link_or_reparse_point(path: Path) -> bool:
-        if path.is_symlink():
-            return True
-        if os.name != "nt":
-            return False
-        try:
-            attributes = getattr(path.lstat(), "st_file_attributes", 0)
-        except OSError:
-            return False
-        if not isinstance(attributes, int):
-            return False
-        reparse_flag = getattr(
-            stat,
-            "FILE_ATTRIBUTE_REPARSE_POINT",
-            0x0400,
-        )
-        return bool(attributes & reparse_flag)
-
-    @staticmethod
     def _harden_path(path: Path, mode: int, label: str) -> bool:
-        if MiHomeDataManager._is_link_or_reparse_point(path):
-            logger.error(f"[MiHome] {label}不能是链接或重解析点")
-            return False
         try:
+            if is_link_or_reparse_point(path):
+                logger.error(f"[MiHome] {label}不能是链接或重解析点")
+                return False
             path.chmod(mode)
             if os.name != "nt":
                 actual_mode = stat.S_IMODE(path.stat().st_mode)
@@ -74,12 +59,12 @@ class MiHomeDataManager:
     def auth_exists(self) -> bool:
         return (
             self.auth_path.exists()
-            or self._is_link_or_reparse_point(self.auth_path)
+            or is_link_or_reparse_point(self.auth_path)
         )
 
     def harden_auth_file(self) -> bool:
         if (
-            self._is_link_or_reparse_point(self.auth_path)
+            is_link_or_reparse_point(self.auth_path)
             or not self.auth_path.exists()
             or not self.auth_path.is_file()
         ):
@@ -90,21 +75,24 @@ class MiHomeDataManager:
     def auth_storage_is_secure(self) -> bool:
         if not self._harden_path(self.data_dir, 0o700, "插件数据目录"):
             return False
-        if self._is_link_or_reparse_point(self.auth_path):
-            logger.error("[MiHome] 登录凭证路径不能是链接或重解析点")
+        try:
+            if is_link_or_reparse_point(self.auth_path):
+                logger.error("[MiHome] 登录凭证路径不能是链接或重解析点")
+                return False
+            if self.auth_path.exists():
+                return self.harden_auth_file()
+        except OSError as exc:
+            logger.error(f"[MiHome] 登录凭证路径无法访问: {type(exc).__name__}")
             return False
-        if self.auth_path.exists():
-            return self.harden_auth_file()
         return True
 
     def clear_auth_file(self) -> bool:
-        if not self.auth_exists():
-            return True
         try:
-            self.auth_path.unlink()
+            if self.auth_exists():
+                self.auth_path.unlink(missing_ok=True)
             return True
         except Exception as e:
-            logger.error(f"[MiHome] 文件移除失败: {e}")
+            logger.error(f"[MiHome] 登录凭证移除失败: {type(e).__name__}")
             return False
 
     def clear_state_backups(self) -> bool:
@@ -115,6 +103,7 @@ class MiHomeDataManager:
             patterns = (
                 f"{self.state_path.name}.corrupt-*",
                 ".state-*.tmp",
+                ".auth-*.tmp",
             )
             for pattern in patterns:
                 for backup_path in self.data_dir.glob(pattern):
@@ -132,28 +121,41 @@ class MiHomeDataManager:
             return ok
 
     def _state_storage_is_linked(self) -> bool:
-        return self._is_link_or_reparse_point(self.data_dir) or self._is_link_or_reparse_point(
+        return is_link_or_reparse_point(self.data_dir) or is_link_or_reparse_point(
             self.state_path,
         )
 
+    @staticmethod
+    def _state_signature(info: os.stat_result) -> tuple[int, ...]:
+        return (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size)
+
     def load_state(self) -> Dict[str, Any]:
         with self._state_lock:
-            if self._state_storage_is_linked():
-                logger.error("[MiHome] 状态文件不能是链接或重解析点")
-                self._state_corrupt = False
-                return {}
-            if not self.state_path.exists():
-                self._state_corrupt = False
-                return {}
             try:
+                if self._state_storage_is_linked():
+                    logger.error("[MiHome] 状态文件不能是链接或重解析点")
+                    self._state_cache = None
+                    self._state_corrupt = False
+                    return {}
+                signature = self._state_signature(self.state_path.stat())
+                cached = getattr(self, "_state_cache", None)
+                if cached is not None and cached[0] == signature:
+                    return deepcopy(cached[1])
                 with self.state_path.open("r", encoding="utf-8") as f:
+                    signature = self._state_signature(os.fstat(f.fileno()))
                     state = json.load(f)
                 if not isinstance(state, dict):
                     raise ValueError("状态文件根节点必须是对象")
                 self._state_corrupt = False
+                self._state_cache = (signature, deepcopy(state))
                 return state
+            except FileNotFoundError:
+                self._state_cache = None
+                self._state_corrupt = False
+                return {}
             except Exception as e:
-                logger.debug(f"[MiHome] 状态文件读取忽略: {e}")
+                logger.debug(f"[MiHome] 状态文件读取忽略: {type(e).__name__}")
+                self._state_cache = None
                 self._state_corrupt = True
                 return {}
 
@@ -182,8 +184,8 @@ class MiHomeDataManager:
     @staticmethod
     def _files_have_same_content(first: Path, second: Path) -> bool:
         if (
-            MiHomeDataManager._is_link_or_reparse_point(first)
-            or MiHomeDataManager._is_link_or_reparse_point(second)
+            is_link_or_reparse_point(first)
+            or is_link_or_reparse_point(second)
         ):
             return False
         try:
@@ -301,6 +303,7 @@ class MiHomeDataManager:
                     raise PermissionError("临时状态文件权限加固失败")
                 os.replace(temp_path, self.state_path)
                 temp_path = None
+                self._state_cache = None
                 self._state_corrupt = False
                 if not self._harden_path(self.state_path, 0o600, "状态文件"):
                     return False

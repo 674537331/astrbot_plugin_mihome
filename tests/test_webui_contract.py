@@ -62,6 +62,9 @@ def load_web_api_module():
     client_module.MiHomeAuthError = MiHomeAuthError
     client_module.MiHomeClientError = MiHomeClientError
     client_module.MiHomeControlError = MiHomeControlError
+    client_module.MiHomeCredentialStorageError = type("MiHomeCredentialStorageError", (MiHomeClientError,), {})
+    client_module.MiHomeSpecError = type("MiHomeSpecError", (MiHomeClientError,), {})
+    client_module.ControlOutcome = __import__("enum").StrEnum("ControlOutcome", {"CONFIRMED": "cloud_confirmed"})
     sys.modules[client_module.__name__] = client_module
 
     astrbot = types.ModuleType("astrbot")
@@ -163,6 +166,11 @@ class _DataManager:
 
 
 class _Client:
+    account = "a" * 64
+
+    def account_fingerprint(self):
+        return self.account
+
     async def get_login_status(self, state=None):
         state = state or {}
         return {
@@ -235,6 +243,13 @@ class WebAPIBehaviorTests(unittest.TestCase):
                 ("devices/sync", "POST"),
                 ("devices/mappings", "POST"),
                 ("devices/status", "GET"),
+                ("devices/spec", "GET"),
+                ("devices/spec/refresh", "POST"),
+                ("devices/snapshot", "GET"),
+                ("devices/statistics", "GET"),
+                ("devices/speaker/settings", "GET"),
+                ("devices/speaker/settings", "POST"),
+                ("devices/speaker/broadcast", "POST"),
                 ("devices/camera/stream", "POST"),
                 ("scenes", "GET"),
                 ("scenes/sync", "POST"),
@@ -278,12 +293,127 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertTrue(accepted["payload"]["ok"])
         plugin._render_readonly_status_by_alias.assert_awaited_once_with("客厅灯", for_webui=True)
 
+    def test_spec_and_snapshot_require_current_saved_alias(self):
+        api, plugin = self.build_api({"device_map": {"灯": "device-a"}})
+        plugin.client.get_device_capabilities = AsyncMock(return_value={"metadata": {"properties": []}})
+        plugin.client.get_status_snapshot = AsyncMock(return_value={
+            "is_snapshot": True, "captured_at": "2026-01-01T10:00:00+00:00", "states": {"on": "True"},
+        })
+        with patch.object(self.web.request, "query", {"alias": "灯", "did": "wrong"}):
+            denied = asyncio.run(self.web._safe_handler(api.get_device_spec)())
+        self.assertEqual(denied["status_code"], 409)
+        plugin.client.get_device_capabilities.assert_not_awaited()
+        with patch.object(self.web.request, "query", {"alias": "灯", "did": "device-a"}):
+            result = asyncio.run(api.get_device_spec())
+            snapshot = asyncio.run(api.get_device_snapshot())
+        self.assertTrue(result["payload"]["ok"])
+        self.assertTrue(snapshot["payload"]["is_snapshot"])
+        plugin.client.get_device_capabilities.assert_awaited_once_with(
+            "device-a", include_metadata=True, refresh=False,
+        )
+
+    def test_speaker_requires_independent_opt_in_and_bound_did(self):
+        api, plugin = self.build_api(
+            {"device_map": {"音箱": "speaker-a"}},
+            {"did_to_model": {"speaker-a": "xiaomi.wifispeaker.oh2p"}},
+        )
+        plugin.client.broadcast_text = AsyncMock(return_value=True)
+        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试",
+                                  "confirm": True, "revision": api._speaker_revision()})
+        denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
+        self.assertEqual(denied["status_code"], 403)
+        plugin.client.broadcast_text.assert_not_awaited()
+        self.set_request_payload({
+            "alias": "音箱", "did": "speaker-a", "authorized": True,
+            "confirm": True, "revision": api._speaker_revision(),
+        })
+        previous_mapping_revision = self.mapping_revision(api)
+        result = asyncio.run(api.save_speaker_settings())
+        self.assertTrue(result["payload"]["authorized"])
+        self.assertEqual(result["payload"]["previous_mapping_revision"], previous_mapping_revision)
+        self.assertEqual(result["payload"]["mapping_revision"], self.mapping_revision(api))
+        self.assertNotEqual(result["payload"]["mapping_revision"], previous_mapping_revision)
+        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试",
+                                  "confirm": True, "revision": api._speaker_revision()})
+        result = asyncio.run(api.broadcast_speaker())
+        self.assertTrue(result["payload"]["confirmed"])
+        plugin.client.broadcast_text.assert_awaited_once()
+        self.assertEqual(plugin.client.broadcast_text.await_args.args, ("speaker-a", "测试", "音箱"))
+        self.assertTrue(plugin.client.broadcast_text.await_args.kwargs["authorization_guard"]())
+        plugin.config["device_map"] = {"音箱": "speaker-b"}
+        self.set_request_payload({"alias": "音箱", "did": "speaker-b", "text": "测试",
+                                  "confirm": True, "revision": api._speaker_revision()})
+        denied = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
+        self.assertEqual(denied["status_code"], 403)
+
+    def test_speaker_errors_distinguish_rejection_and_uncertainty(self):
+        api, plugin = self.build_api(
+            {"device_map": {"音箱": "speaker-a"}, "speaker_tool": {
+                "enable": True, "allowed_devices": ["speaker-a"], "account": "a" * 64,
+            }},
+            {"did_to_model": {"speaker-a": "xiaomi.wifispeaker.oh2p"}},
+        )
+        self.set_request_payload({"alias": "音箱", "did": "speaker-a", "text": "测试",
+                                  "confirm": True, "revision": api._speaker_revision()})
+        for reason, status, message in (
+            ("device_not_found", 404, "未下发"),
+            ("control_permission_changed", 409, "未下发"),
+            ("cloud_rejected:-1", 502, "拒绝"),
+            ("operation_outcome_unknown", 502, "结果未知"),
+        ):
+            with self.subTest(reason=reason):
+                plugin.client.broadcast_text = AsyncMock(side_effect=self.web.MiHomeControlError(reason))
+                response = asyncio.run(self.web._safe_handler(api.broadcast_speaker)())
+                self.assertEqual(response["status_code"], status)
+                self.assertIn(message, response["payload"]["error"])
+
+    def test_speaker_confirmation_does_not_carry_over_to_a_different_account(self):
+        api, plugin = self.build_api(
+            {"device_map": {"音箱": "speaker-a"}, "speaker_tool": {
+                "enable": True, "allowed_devices": ["speaker-a"], "account": "a" * 64,
+            }},
+            {"did_to_model": {"speaker-a": "xiaomi.wifispeaker.oh2p"}},
+        )
+        plugin.client.broadcast_text = AsyncMock()
+        revision = api._speaker_revision()
+        target = {"alias": "音箱", "did": "speaker-a", "text": "测试", "revision": revision}
+        self.set_request_payload(target)
+        handler = self.web._safe_handler(api.broadcast_speaker)
+        self.assertEqual(asyncio.run(handler())["status_code"], 400)
+        plugin.client.account = "b" * 64
+        self.set_request_payload({**target, "confirm": True})
+        self.assertEqual(asyncio.run(handler())["status_code"], 409)
+        self.set_request_payload({**target, "confirm": True, "revision": api._speaker_revision()})
+        self.assertEqual(asyncio.run(handler())["status_code"], 403)
+        plugin.client.broadcast_text.assert_not_awaited()
+
+    def test_statistics_range_and_target_validation(self):
+        api, plugin = self.build_api({"device_map": {"灯": "device-a"}})
+        plugin.client.get_observed_history = AsyncMock(return_value={"points": []})
+        handler = self.web._safe_handler(api.get_device_statistics)
+        with patch.object(self.web.request, "query", {
+            "alias": "灯", "did": "device-a", "source": "observed", "days": "999",
+        }):
+            self.assertEqual(asyncio.run(handler())["status_code"], 400)
+        with patch.object(self.web.request, "query", {
+            "alias": "灯", "did": "wrong", "source": "observed", "days": "1",
+        }):
+            self.assertEqual(asyncio.run(handler())["status_code"], 409)
+        plugin.client.get_observed_history.assert_not_awaited()
+        with patch.object(self.web.request, "query", {
+            "alias": "灯", "did": "device-a", "source": "observed", "days": "1",
+        }):
+            self.assertTrue(asyncio.run(handler())["payload"]["ok"])
+        plugin.client.get_observed_history.assert_awaited_once_with("device-a", 1)
+
     def test_diagnostics_can_exclude_cached_errors(self):
-        api, _ = self.build_api()
+        api, plugin = self.build_api()
         original = asyncio.run(api.get_diagnostics())
+        self.assertEqual(plugin.data_manager.load_count, 1)
         self.assertIn("recent_errors", {check["code"] for check in original["payload"]["checks"]})
         self.set_request_payload({"include_cached_errors": False})
         response = asyncio.run(api.run_diagnostics())
+        self.assertEqual(plugin.data_manager.load_count, 2)
         codes = {check["code"] for check in response["payload"]["checks"]}
         self.assertNotIn("recent_errors", codes)
 
@@ -348,13 +478,41 @@ class WebAPIBehaviorTests(unittest.TestCase):
         )
         self.assertEqual(category_map["客厅灯"], "开关类别")
 
+    def test_category_only_save_updates_the_original_json_and_preserves_control(self):
+        mapping = {"客厅空调": "123", "客厅冷气": "123"}
+        categories = {"客厅空调": "开关类别", "客厅冷气": "无类别"}
+        control = {"enable": True, "admin_only": True, "allowed_devices": list(mapping)}
+        api, plugin = self.build_api({
+            "device_map": json.dumps(mapping), "device_category_map": json.dumps(categories),
+            "control_tool": control,
+        })
+        submission = {
+            "mappings": [
+                {"alias": alias, "did": did, "category": "空调类别"}
+                for alias, did in mapping.items()
+            ],
+            "revision": self.mapping_revision(api),
+        }
+        self.set_request_payload(submission)
+        preview = asyncio.run(api.save_device_mappings())["payload"]
+        self.assertEqual(json.loads(plugin.config["device_category_map"]), categories)
+        self.assertEqual(plugin.config.save_count, 0)
+        self.assertEqual(len(preview["changes"]["changed"]), 2)
+        self.assertEqual(preview["changes"]["control_allowlist_removed"], [])
+        self.set_request_payload({**submission, "revision": preview["revision"], "confirm": True})
+        self.assertTrue(asyncio.run(api.save_device_mappings())["payload"]["saved"])
+        self.assertEqual(json.loads(plugin.config["device_category_map"]), dict.fromkeys(mapping, "空调类别"))
+        self.assertEqual(json.loads(plugin.config["device_map"]), mapping)
+        self.assertEqual(plugin.config["control_tool"], control)
+        self.assertEqual(plugin.config.save_count, 1)
+
     def test_plug_category_roundtrips_and_matches_reported_model(self):
-        api, _plugin = self.build_api()
+        api, _plugin = self.build_api(state={"did_to_model": {"123": "cuco.plug.v3"}})
         _devices, categories = api._parse_mapping_rows({"mappings": [
             {"alias": "插座", "did": "123", "category": "插座类别"},
         ]})
         self.assertEqual(categories["插座"], "插座类别")
-        rows = api._build_device_rows([{"did": "123", "model": "cuco.plug.v3"}])
+        rows = asyncio.run(api.get_devices())["payload"]["devices"]
         self.assertTrue(rows[0]["profile_matched"])
         self.assertIn("插座类别", self.web.CATEGORY_OPTIONS)
         script = (PAGE_DIR / "app.js").read_text(encoding="utf-8")
@@ -499,6 +657,19 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertNotIn("pass-secret", redacted)
         self.assertIn("已隐藏", redacted)
 
+    def test_spec_type_suggestions_do_not_change_configured_mapping(self):
+        urn = "urn:miot-spec-v2:device:outlet:0000A002:example-plug:1"
+        api, plugin = self.build_api(state={
+            "did_to_name": {"did-1": "插座"},
+            "did_to_model": {"did-1": "unknown.plug"},
+            "did_to_spec_type": {"did-1": urn},
+        })
+        row = api._cached_device_rows()[0]
+        self.assertEqual(row["suggested_category"], "插座类别")
+        self.assertFalse(row["configured"])
+        self.assertEqual(row["mappings"], [])
+        self.assertFalse(row["profile_matched"])
+
     def test_cached_device_rows_reuses_one_state_snapshot(self):
         api, plugin = self.build_api(
             state={
@@ -518,10 +689,10 @@ class WebAPIBehaviorTests(unittest.TestCase):
             config={"device_map": {"共享灯": "shared-a", "空别名": "", "无设备": None}},
             state={"did_to_name": {"own-a": "新名称", "shared-a": "共享灯"}},
         )
-        api._device_snapshot = [
+        api._device_snapshot = api._compact_device_snapshot([
             {"did": "own-a", "name": "旧名称", "isOnline": True},
             {"did": "old-a", "name": "已移除"},
-        ]
+        ])
 
         rows = {row["did"]: row for row in api._cached_device_rows()}
 
@@ -531,18 +702,23 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertIsNone(rows["shared-a"]["online"])
         self.assertFalse(rows["shared-a"].get("missing_from_cloud", False))
 
-    def test_status_endpoint_reuses_one_state_snapshot(self):
+    def test_status_counts_cached_and_configured_devices_without_building_rows(self):
         api, plugin = self.build_api(
+            config={"device_map": {"客厅灯": "did-1", "备用灯": "did-1", "旧设备": "gone"}},
             state={
-                "did_to_name": {"did-1": "客厅灯"},
+                "did_to_name": {"did-1": "客厅灯", "did-2": "插座"},
                 "did_to_model": {"did-1": "example.light.v1"},
                 "scenes": [],
             }
         )
 
-        response = asyncio.run(api.get_status())
+        with patch.object(api, "_cached_device_rows", side_effect=AssertionError("detail rows")):
+            response = asyncio.run(api.get_status())
 
         self.assertTrue(response["payload"]["ok"])
+        self.assertEqual(response["payload"]["summary"]["cloud_device_count"], 2)
+        self.assertEqual(response["payload"]["summary"]["configured_alias_count"], 3)
+        self.assertEqual(response["payload"]["summary"]["unmapped_device_count"], 1)
         self.assertEqual(plugin.data_manager.load_count, 1)
 
     def test_status_keeps_cloud_failure_out_of_authorization_state(self):
@@ -572,6 +748,24 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertEqual(auth["last_error_scope"], "authorization")
         self.assertEqual(auth["credential_state"], "invalid")
         self.assertTrue(auth["authorization_problem"])
+
+    def test_unreadable_credentials_keep_account_snapshot_after_failed_logout(self):
+        api, plugin = self.build_api()
+        message = "登录凭证路径无法访问，请检查插件数据目录权限"
+        plugin.client.get_login_status = AsyncMock(return_value={
+            "auth_exists": None, "credential_storage_error": message,
+        })
+        plugin.client.logout = AsyncMock(side_effect=self.web.MiHomeCredentialStorageError(message))
+        api._device_snapshot = {"123": (True, False)}
+        response = asyncio.run(api.get_status())
+        auth = response["payload"]["auth"]
+        self.assertEqual(auth["credential_state"], "attention")
+        self.assertIn("权限", auth["last_login_error"])
+        self.set_request_payload({"confirm": "退出登录"})
+        response = asyncio.run(self.web._safe_handler(api.logout)())
+        self.assertEqual(response["status_code"], 503)
+        self.assertEqual(response["payload"]["error"], message)
+        self.assertEqual(api._device_snapshot, {"123": (True, False)})
 
     def test_auth_poll_prefers_current_terminal_login_detail(self):
         api, plugin = self.build_api()
@@ -688,11 +882,7 @@ class WebAPIBehaviorTests(unittest.TestCase):
             ]
         )
 
-        self.assertEqual(
-            set(snapshot[0]),
-            {"did", "name", "model", "isOnline", "isShared"},
-        )
-        self.assertTrue(snapshot[0]["isShared"])
+        self.assertEqual(snapshot, {"did-1": (True, True)})
 
     def test_login_payload_hides_raw_url_and_blocks_parallel_operations(self):
         api, _plugin = self.build_api()
@@ -884,20 +1074,14 @@ class WebAPIBehaviorTests(unittest.TestCase):
                 return {"auth_exists": False}
 
         plugin.client = LogoutClient()
-        api._device_snapshot = [
-            {
-                "did": "123",
-                "name": "旧账号设备",
-                "model": "old.model",
-            }
-        ]
+        api._device_snapshot = {"123": (False, True)}
         api._device_snapshot_at = "2026-07-24 12:00:00"
         self.set_request_payload({"confirm": "退出登录"})
 
         response = asyncio.run(api.logout())
 
         self.assertTrue(response["payload"]["credential_removed"])
-        self.assertEqual(api._device_snapshot, [])
+        self.assertEqual(api._device_snapshot, {})
         self.assertEqual(api._device_snapshot_at, "")
         self.assertIn("旧账号设备", plugin.config["device_map"])
         self.assertIn("旧账号设备", plugin.config["device_category_map"])
@@ -1092,6 +1276,48 @@ class WebAPIBehaviorTests(unittest.TestCase):
             asyncio.run(api.save_tool_settings())
         self.assertEqual(dict(plugin.config), original)
 
+    def test_cancelled_mapping_and_tool_saves_restore_values_and_absent_keys(self):
+        original = {
+            "device_map": '{"音箱": "123"}',
+            "control_tool": {"enable": True, "admin_only": True, "allowed_devices": ["音箱"]},
+            "speaker_tool": {"enable": True, "allowed_devices": ["123"], "account": "a" * 64},
+        }
+        for kind in ("mapping", "tool"):
+            with self.subTest(kind=kind):
+                api, plugin = self.build_api(original)
+                if kind == "mapping":
+                    handler = api.save_device_mappings
+                    self.set_request_payload({
+                        "mappings": [], "confirm": True, "revision": self.mapping_revision(api),
+                    })
+                else:
+                    handler = api.save_tool_settings
+                    self.set_request_payload({
+                        "enable_readonly_tool": True,
+                        "scene_tool": {"enable": False, "admin_only": True},
+                        "control_tool": {"enable": False, "admin_only": True, "allowed_devices": []},
+                        "revision": self.tool_revision(api),
+                    })
+
+                async def cancel_during_persistence():
+                    started = asyncio.Event()
+
+                    async def save_config():
+                        started.set()
+                        await asyncio.Future()
+
+                    plugin.config.save_config = save_config
+                    task = asyncio.create_task(handler())
+                    await asyncio.wait_for(started.wait(), timeout=2)
+                    self.assertNotEqual(dict(plugin.config), original)
+                    task.cancel()
+                    with self.assertRaises(asyncio.CancelledError):
+                        await task
+                    self.assertFalse(api._operation_lock.locked())
+
+                asyncio.run(cancel_during_persistence())
+                self.assertEqual(dict(plugin.config), original)
+
 
 class WebUIStaticContractTests(unittest.TestCase):
     def test_page_uses_bridge_without_direct_dashboard_access(self):
@@ -1114,9 +1340,10 @@ class WebUIStaticContractTests(unittest.TestCase):
         self.assertIn("#12875d", style.lower())
         self.assertNotIn("#ff6900", style.lower())
         self.assertIn('id="save-device-mappings"', html)
-        self.assertIn(
-            '$("#save-device-mappings").addEventListener("click", reviewAndSaveMappings)',
+        self.assertRegex(
             script,
+            r'\$\("#save-device-mappings"\)\.addEventListener\("click", '
+            r'(?:reviewAndSaveMappings|\(\) => reviewAndSaveMappings\(\))\)',
         )
         self.assertIn(".save-dock { display: none !important; }", style)
         self.assertIn("state.tools = normalizeTools(saved)", script)
@@ -1324,7 +1551,7 @@ class WebUIStaticContractTests(unittest.TestCase):
         self.assertRegex(
             metadata,
             re.compile(
-                r'^astrbot_version:\s*">=4\.24\.2"\s*$',
+                r'^astrbot_version:\s*">=4\.26\.0"\s*$',
                 re.MULTILINE,
             ),
         )

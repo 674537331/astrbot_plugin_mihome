@@ -225,8 +225,12 @@
               <option value="mapped">已映射</option>
               <option value="unmapped">未映射</option>
               <option value="shared">共享设备</option>
+              <option value="online">云端在线</option>
+              <option value="offline">云端离线</option>
+              <option value="unknown">状态未知</option>
             </select>
           </label>
+          <button class="button button-secondary" id="suggest-mappings" type="button">填充当前列表未配置设备</button>
           <div class="device-summary" id="device-summary">尚未读取设备</div>
         </div>
 
@@ -235,6 +239,11 @@
           <div class="empty-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M7 2h10a3 3 0 0 1 3 3v14a3 3 0 0 1-3 3H7a3 3 0 0 1-3-3V5a3 3 0 0 1 3-3Zm0 2a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h10a1 1 0 0 0 1-1V5a1 1 0 0 0-1-1H7Z"/></svg></div>
           <h3>还没有可显示的设备</h3>
           <p>请先登录米家账号，再同步云端设备列表。</p>
+        </div>
+
+        <div class="button-row device-category-actions">
+          <button class="button button-secondary" id="recognize-all-categories" type="button" disabled>全部自动识别</button>
+          <button class="button button-secondary" id="recognize-remaining-categories" type="button" disabled>剩余自动识别</button>
         </div>
 
         <div class="save-dock" id="mapping-save-dock" hidden>
@@ -410,6 +419,45 @@
           <strong>状态读取失败</strong>
           <p id="device-detail-error-message">请稍后重试。</p>
         </div>
+        <section class="device-extra" id="device-extra" aria-labelledby="device-extra-title">
+          <h3 id="device-extra-title">设备能力与历史快照</h3>
+          <p class="extra-note">设备规格仅供查看，规格可写不代表控制授权。快照为历史数据，不会替代实时状态。</p>
+          <div class="button-row">
+            <button class="button button-secondary" id="device-spec-load" type="button">查看能力</button>
+            <button class="button button-ghost" id="device-spec-refresh" type="button">刷新规格</button>
+            <button class="button button-ghost" id="device-snapshot-load" type="button">最后状态快照</button>
+          </div>
+          <p id="device-extra-message" class="extra-note" role="status"></p>
+          <div id="device-spec-results"></div>
+          <div id="device-snapshot-results"></div>
+        </section>
+        <section class="device-extra" aria-labelledby="device-history-title">
+          <h3 id="device-history-title">历史统计</h3>
+          <p class="extra-note">本地历史仅记录本次运行的实际查询；云端耗电统计仅开放已核对协议的型号。</p>
+          <div class="extra-form">
+            <label>数据来源 <select id="device-history-source">
+              <option value="observed">本地观测记录</option>
+              <option value="cloud">云端月度耗电统计</option>
+            </select></label>
+            <label>时间范围 <select id="device-history-days"><option value="1">最近 1 天</option></select></label>
+          </div>
+          <button class="button button-secondary" id="device-history-load" type="button">读取历史</button>
+          <p id="device-history-message" class="extra-note" role="status"></p>
+          <div id="device-history-results"></div>
+        </section>
+        <section class="device-extra" id="speaker-panel" aria-labelledby="speaker-title" hidden>
+          <h3 id="speaker-title">小爱音箱 · 文本播报</h3>
+          <p id="speaker-authorization" class="extra-note" role="status">请先读取当前授权</p>
+          <div class="button-row">
+            <button class="button button-secondary" id="speaker-settings-load" type="button">读取授权</button>
+            <button class="button button-ghost" id="speaker-authorize" type="button" disabled>授权独立播报</button>
+          </div>
+          <label class="speaker-input-label">播报内容
+            <textarea id="speaker-text" maxlength="1000" rows="3" autocomplete="off" placeholder="输入单行纯文本"></textarea>
+          </label>
+          <button class="button button-primary" id="speaker-send" type="button" disabled>确认播报</button>
+          <p id="speaker-result" class="extra-note" role="status"></p>
+        </section>
         <section class="camera-stream" id="camera-stream" aria-labelledby="camera-stream-title" hidden>
           <h3 id="camera-stream-title">摄像头直播</h3>
           <div class="button-row">

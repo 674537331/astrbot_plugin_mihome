@@ -27,6 +27,12 @@ const ENDPOINTS = Object.freeze({
   devicesSync: "devices/sync",
   deviceMappings: "devices/mappings",
   deviceStatus: "devices/status",
+  deviceSpec: "devices/spec",
+  refreshSpec: "devices/spec/refresh",
+  deviceSnapshot: "devices/snapshot",
+  deviceStatistics: "devices/statistics",
+  speakerSettings: "devices/speaker/settings",
+  speakerBroadcast: "devices/speaker/broadcast",
   cameraStream: "devices/camera/stream",
   scenes: "scenes",
   scenesSync: "scenes/sync",
@@ -81,6 +87,7 @@ const state = {
   status: {},
   categories: [...DEVICE_CATEGORIES],
   devices: [],
+  deviceSnapshotAt: "",
   originalMappings: new Map(),
   mappingRevision: "",
   scenes: [],
@@ -739,6 +746,7 @@ async function logout() {
     state.toolLoading = false;
     state.status = {};
     state.devices = [];
+    state.deviceSnapshotAt = "";
     state.scenes = [];
     state.sceneCacheTime = "";
     state.tools = {
@@ -858,8 +866,11 @@ function normalizeDevices(payload) {
         cloudName: text(item.cloud_name ?? item.name, "未命名设备").trim() || "未命名设备",
         model: text(item.model).trim(),
         cameraHlsSupported: item.camera_hls_supported === true,
+        speakerBroadcastSupported: item.speaker_broadcast_supported === true,
+        cloudEnergySupported: item.cloud_energy_supported === true,
         alias: primary.alias,
         category: state.categories.includes(category) ? category : "无类别",
+        suggestedCategory: state.categories.includes(item.suggested_category) ? item.suggested_category : "无类别",
         legacyMappings,
         source: text(item.source ?? item.ownership).toLowerCase(),
         shared: bool(item.shared ?? item.is_shared, false) || text(item.source).toLowerCase() === "shared",
@@ -869,8 +880,9 @@ function normalizeDevices(payload) {
           ?? item.matched_by
           ?? (item.profile_matched ? "型号画像已匹配" : ""),
         ).trim(),
+        missingSpecUrn: item.has_spec_urn === false,
         missingFromCloud: bool(item.missing_from_cloud, false),
-        online: item.online === undefined ? null : bool(item.online),
+        online: typeof item.online === "boolean" ? item.online : null,
       };
     });
 }
@@ -892,6 +904,7 @@ async function loadDevices(sync = false) {
     ) return state.devices;
     const normalized = normalizeDevices(payload);
     state.devices = normalized;
+    state.deviceSnapshotAt = text(payload?.snapshot_at ?? payload?.synced_at);
     state.mappingRevision = text(payload && payload.revision).trim();
     state.loaded.devices = true;
     snapshotMappings();
@@ -911,17 +924,25 @@ function snapshotMappings() {
   state.originalMappings = new Map(
     state.devices.map((device) => [
       device.did,
-      { alias: device.alias.trim(), category: device.category || "无类别" },
+      {
+        alias: device.alias.trim(),
+        category: device.category || "无类别",
+        legacyMappings: device.legacyMappings.map(({ alias, category }) => ({ alias: alias.trim(), category })),
+      },
     ]),
   );
+}
+
+function deviceAliases(device) {
+  return [device.alias, ...device.legacyMappings.map(({ alias }) => alias)]
+    .map((alias) => alias.trim()).filter(Boolean);
 }
 
 function getDuplicateAliases() {
   const counts = new Map();
   state.devices.forEach((device) => {
-    [device.alias, ...device.legacyMappings.map((mapping) => mapping.alias)].forEach((rawAlias) => {
-      const alias = text(rawAlias).trim();
-      if (alias) counts.set(alias, (counts.get(alias) || 0) + 1);
+    deviceAliases(device).forEach((alias) => {
+      counts.set(alias, (counts.get(alias) || 0) + 1);
     });
   });
   return new Set(Array.from(counts).filter(([, count]) => count > 1).map(([alias]) => alias));
@@ -930,7 +951,10 @@ function getDuplicateAliases() {
 function getMappingChanges() {
   return state.devices.filter((device) => {
     const original = state.originalMappings.get(device.did) || { alias: "", category: "无类别" };
-    return device.alias.trim() !== original.alias || device.category !== original.category;
+    return device.alias.trim() !== original.alias
+      || device.category !== original.category
+      || JSON.stringify(device.legacyMappings.map(({ alias, category }) => ({ alias: alias.trim(), category })))
+        !== JSON.stringify(original.legacyMappings || []);
   });
 }
 
@@ -964,13 +988,12 @@ function createDeviceItem(device, duplicateAliases) {
   const tags = createElement("div", "device-tags");
   if (device.shared) tags.append(createElement("span", "mini-tag is-shared", "共享设备"));
   if (device.profile) tags.append(createElement("span", "mini-tag is-profile", device.profile));
-  if (device.legacyMappings.length) {
-    const legacyTag = createElement("span", "mini-tag is-warning", `另保留 ${device.legacyMappings.length} 个旧别名`);
-    legacyTag.title = device.legacyMappings.map((mapping) => mapping.alias).join("、");
-    tags.append(legacyTag);
+  if (device.suggestedCategory !== "无类别" && device.category === "无类别") {
+    tags.append(createElement("span", "mini-tag", "建议：" + device.suggestedCategory));
   }
   if (device.missingFromCloud) tags.append(createElement("span", "mini-tag is-warning", "当前云端列表未发现"));
-  if (device.online !== null) tags.append(createElement("span", "mini-tag", device.online ? "云端在线" : "状态未知"));
+  else if (device.missingSpecUrn) tags.append(createElement("span", "mini-tag is-warning", "云端规格 URN 缺失或无效"));
+  if (device.online !== null) tags.append(createElement("span", "mini-tag", device.online ? "同步时在线" : "同步时离线"));
   if (tags.childElementCount) name.append(tags);
   identity.append(avatar, name);
 
@@ -978,7 +1001,7 @@ function createDeviceItem(device, duplicateAliases) {
   const aliasLabel = createElement("label", "", "设备别名");
   const aliasInput = document.createElement("input");
   aliasInput.type = "text";
-  aliasInput.maxLength = 48;
+  aliasInput.maxLength = 64;
   aliasInput.placeholder = "例如：客厅 空调";
   aliasInput.value = device.alias;
   aliasInput.dataset.deviceAlias = device.did;
@@ -1008,49 +1031,84 @@ function createDeviceItem(device, duplicateAliases) {
   const statusButton = createElement("button", "button button-secondary", "查看状态");
   statusButton.type = "button";
   statusButton.dataset.viewDeviceStatus = device.did;
-  statusButton.disabled = !device.alias.trim();
-  statusButton.title = device.alias.trim() ? "只读查看设备实时状态" : "请先填写设备别名";
+  statusButton.disabled = !deviceAliases(device).length;
+  statusButton.title = statusButton.disabled ? "请先填写设备别名" : "只读查看设备实时状态";
   action.append(statusButton);
 
   item.append(identity, aliasField, categoryField, action);
+  if (device.legacyMappings.length) {
+    const legacy = createElement("details", "legacy-aliases");
+    legacy.append(createElement("summary", "", "其他别名"));
+    device.legacyMappings.forEach((mapping, index) => {
+      const row = createElement("div", "legacy-alias-row");
+      const input = aliasInput.cloneNode();
+      delete input.dataset.deviceAlias;
+      input.dataset.legacyAlias = String(index);
+      input.value = mapping.alias;
+      input.setAttribute("aria-label", `${device.cloudName}的其他别名`);
+      const select = categorySelect.cloneNode(true);
+      delete select.dataset.deviceCategory;
+      select.dataset.legacyCategory = String(index);
+      select.value = mapping.category;
+      const remove = createElement("button", "button button-ghost", "移除别名");
+      remove.type = "button";
+      remove.dataset.removeLegacyAlias = String(index);
+      row.append(input, select, remove);
+      legacy.append(row);
+    });
+    item.append(legacy);
+  }
   return item;
 }
 
-function renderDevices() {
+let deviceSearchTimer;
+
+function filteredDevices() {
   const query = text($("#device-search").value).trim().toLowerCase();
   const filter = $("#device-filter").value;
-  const duplicateAliases = getDuplicateAliases();
-  const filtered = state.devices.filter((device) => {
+  return state.devices.filter((device) => {
+    const aliases = deviceAliases(device);
     const matchesQuery = !query || [
       device.cloudName,
-      device.alias,
+      ...aliases,
       device.did,
       device.model,
+      device.category,
+      device.suggestedCategory,
     ].some((value) => text(value).toLowerCase().includes(query));
     const matchesFilter = filter === "all"
-      || (filter === "mapped" && device.alias.trim())
-      || (filter === "unmapped" && !device.alias.trim())
-      || (filter === "shared" && device.shared);
+      || (filter === "mapped" && aliases.length)
+      || (filter === "unmapped" && !aliases.length)
+      || (filter === "shared" && device.shared)
+      || (filter === "online" && device.online === true)
+      || (filter === "offline" && device.online === false)
+      || (filter === "unknown" && device.online === null);
     return matchesQuery && matchesFilter;
   });
+}
 
+function renderDevices() {
+  window.clearTimeout(deviceSearchTimer);
+  const filtered = filteredDevices();
+  const duplicateAliases = getDuplicateAliases();
   const list = $("#device-list");
   list.replaceChildren(...filtered.map((device) => createDeviceItem(device, duplicateAliases)));
   $("#device-empty").hidden = filtered.length > 0;
 
-  const mapped = state.devices.filter((device) => device.alias.trim()).length;
+  const mapped = state.devices.filter((device) => deviceAliases(device).length).length;
   setText(
     "#device-summary",
     state.devices.length
       ? `显示 ${filtered.length} / ${state.devices.length} 台 · ${mapped} 台已映射`
+        + (state.deviceSnapshotAt ? ` · 同步于 ${formatTime(state.deviceSnapshotAt)}` : "")
       : "尚未读取设备",
   );
-  updateMappingDock();
+  updateConfigEditingState();
 }
 
 function updateDeviceValidation() {
   const duplicates = getDuplicateAliases();
-  $$("[data-device-alias]").forEach((input) => {
+  $$("[data-device-alias], [data-legacy-alias]").forEach((input) => {
     const invalid = duplicates.has(input.value.trim()) && input.value.trim();
     input.classList.toggle("is-invalid", Boolean(invalid));
     if (invalid) {
@@ -1059,12 +1117,6 @@ function updateDeviceValidation() {
     } else {
       input.removeAttribute("aria-invalid");
       input.removeAttribute("title");
-    }
-    const item = input.closest(".device-item");
-    const button = item && $("[data-view-device-status]", item);
-    if (button) {
-      button.disabled = !input.value.trim();
-      button.title = input.value.trim() ? "只读查看设备实时状态" : "请先填写设备别名";
     }
   });
   updateMappingDock();
@@ -1110,11 +1162,15 @@ function updateConfigEditingState() {
     || state.toolSaving
     || state.deviceLoading
     || state.toolLoading;
-  $$("[data-device-alias], [data-device-category]").forEach((field) => {
+  $$("[data-device-alias], [data-device-category], [data-legacy-alias], [data-legacy-category], [data-remove-legacy-alias]").forEach((field) => {
     field.disabled = disabled;
   });
   $("#reset-mappings").disabled = disabled;
   $("#sync-devices").disabled = disabled;
+  $("#suggest-mappings").disabled = disabled;
+  const recognitionDisabled = disabled || state.authLoggingOut || !state.mappingRevision;
+  $("#recognize-all-categories").disabled = recognitionDisabled;
+  $("#recognize-remaining-categories").disabled = recognitionDisabled;
   $("#review-mappings").disabled = disabled;
   [
     "#tool-readonly",
@@ -1144,10 +1200,9 @@ function mappingSummary(changes) {
     const original = state.originalMappings.get(device.did) || { alias: "", category: "无类别" };
     const before = original.alias ? `${original.alias} / ${original.category}` : "未映射";
     const after = device.alias.trim() ? `${device.alias.trim()} / ${device.category}` : "移除映射";
-    const preserved = device.legacyMappings.length
-      ? `；另保留旧别名 ${device.legacyMappings.map((mapping) => mapping.alias).join("、")}`
-      : "";
-    return `${device.cloudName}：${before} → ${after}${preserved}`;
+    const otherBefore = (original.legacyMappings || []).map(({ alias }) => alias).join("、") || "无";
+    const otherAfter = device.legacyMappings.map(({ alias }) => alias.trim()).filter(Boolean).join("、") || "无";
+    return `${device.cloudName}：${before} → ${after}。其他别名 ${otherBefore} → ${otherAfter}`;
   });
 }
 
@@ -1205,10 +1260,13 @@ function formatServerMappingChanges(changes, fallback) {
   if (removedFromControl.length) {
     lines.push(`安全调整：${removedFromControl.join("、")} 将从设备控制白名单移除`);
   }
+  if (changes.speaker_allowlist_removed_count) {
+    lines.push("安全调整：撤销 " + changes.speaker_allowlist_removed_count + " 台已解绑音箱的独立播报授权");
+  }
   return lines.length ? lines : fallback;
 }
 
-async function reviewAndSaveMappings() {
+async function reviewAndSaveMappings(recognition = null) {
   if (state.authLoggingOut) return;
   if (!state.loaded.devices || !state.mappingRevision) {
     showToast("设备配置尚未载入", "请先刷新设备管理页面", "error");
@@ -1234,12 +1292,12 @@ async function reviewAndSaveMappings() {
   }
 
   const changes = getMappingChanges();
-  if (!changes.length) {
+  if (!changes.length && !recognition) {
     showToast("没有待保存的修改", "", "warning");
     return;
   }
 
-  const mappings = collectMappings();
+  const mappings = recognition?.mappings ?? collectMappings();
   const baseRevision = state.mappingRevision;
   const configGeneration = ++state.configGeneration;
   const dataGeneration = state.dataGeneration;
@@ -1258,10 +1316,14 @@ async function reviewAndSaveMappings() {
       throw new Error("后端未返回配置版本，请刷新后重试");
     }
     setMappingSaveLoading(false);
+    const summary = formatServerMappingChanges(preview && preview.changes, mappingSummary(changes));
+    if (recognition) summary.unshift(recognition.summary);
     const confirmed = await openDialog({
-      title: "保存设备映射？",
-      message: "以下修改已通过后端校验。确认后才会写入插件配置，聊天命令与只读 Tool 将使用新的映射。",
-      summary: formatServerMappingChanges(preview && preview.changes, mappingSummary(changes)),
+      title: recognition ? "保存自动识别结果？" : "保存设备映射？",
+      message: recognition
+        ? "确认后会保存识别结果和当前编辑的设备映射。聊天命令与只读 Tool 将使用保存后的分类。"
+        : "以下修改已通过后端校验。确认后才会写入插件配置，聊天命令与只读 Tool 将使用新的映射。",
+      summary,
       confirmLabel: "确认保存",
     });
     if (!confirmed || !isCurrent() || state.authLoggingOut) return;
@@ -1279,7 +1341,21 @@ async function reviewAndSaveMappings() {
     }
     state.configGeneration += 1;
     state.mappingRevision = nextMappingRevision;
-    state.devices.forEach((device) => { device.alias = device.alias.trim(); });
+    const savedCategories = new Map(mappings.map(({ alias, category }) => [alias, category]));
+    state.devices.forEach((device) => {
+      device.alias = device.alias.trim();
+      device.category = savedCategories.get(device.alias) ?? device.category;
+      device.legacyMappings = device.legacyMappings.map(({ alias, category }) => ({
+        alias: alias.trim(),
+        category: savedCategories.get(alias.trim()) ?? category,
+      }))
+        .filter(({ alias }) => alias);
+      if (!device.alias && device.legacyMappings.length) {
+        const primary = device.legacyMappings.shift();
+        device.alias = primary.alias;
+        device.category = primary.category;
+      }
+    });
     snapshotMappings();
     renderDevices();
     renderOverviewMetrics();
@@ -1301,12 +1377,66 @@ async function reviewAndSaveMappings() {
   }
 }
 
+async function recognizeCategories(overwrite) {
+  if (state.mappingSaving || state.toolSaving || state.deviceLoading || state.toolLoading) return;
+  const suggestions = new Map(
+    state.devices.filter((device) => !device.missingFromCloud)
+      .map((device) => [device.did, device.suggestedCategory]),
+  );
+  const mappings = collectMappings();
+  let filled = 0;
+  let replaced = 0;
+  let unresolved = 0;
+  for (const mapping of mappings) {
+    const unclassified = mapping.category === "无类别";
+    if (!overwrite && !unclassified) continue;
+    const suggestion = suggestions.get(mapping.did);
+    if (!suggestion || suggestion === "无类别") {
+      unresolved += 1;
+      continue;
+    }
+    if (suggestion === mapping.category) continue;
+    mapping.category = suggestion;
+    if (unclassified) filled += 1;
+    else replaced += 1;
+  }
+  const summary = `补充 ${filled} 项，覆盖 ${replaced} 项，无法识别 ${unresolved} 项。`;
+  if (!filled && !replaced) {
+    showToast("分类没有变化", summary, "warning");
+    return;
+  }
+  await reviewAndSaveMappings({ mappings, summary });
+}
+
+function suggestMappings() {
+  if (state.mappingSaving || state.toolSaving || state.deviceLoading || state.toolLoading) return;
+  const visibleDids = new Set(filteredDevices().map((device) => device.did));
+  const used = new Set(state.devices.flatMap(deviceAliases));
+  // Skip duplicate names rather than selecting an arbitrary device.
+  const unmapped = state.devices.filter((device) => !deviceAliases(device).length && !device.missingFromCloud);
+  const counts = new Map();
+  unmapped.forEach((device) => counts.set(device.cloudName, (counts.get(device.cloudName) || 0) + 1));
+  let added = 0;
+  unmapped.filter((device) => visibleDids.has(device.did)).forEach((device) => {
+    const alias = device.cloudName.trim();
+    if (!alias || alias.length > 64 || /[\u0000-\u001f\u007f-\u009f]/.test(alias)
+        || used.has(alias) || counts.get(device.cloudName) !== 1) return;
+    device.alias = alias;
+    if (device.category === "无类别") device.category = device.suggestedCategory;
+    used.add(alias);
+    added += 1;
+  });
+  renderDevices();
+  showToast("已填充建议映射", added + " 台待确认保存；重名设备需手动配置。");
+}
+
 function resetMappings() {
   state.devices.forEach((device) => {
     const original = state.originalMappings.get(device.did);
     if (!original) return;
     device.alias = original.alias;
     device.category = original.category;
+    device.legacyMappings = original.legacyMappings.map((mapping) => ({ ...mapping }));
   });
   renderDevices();
   showToast("已撤销未保存修改", "", "warning");
@@ -1437,6 +1567,213 @@ function normalizeStateEntries(payload) {
   });
 }
 
+function renderDeviceSpec(spec) {
+  const panel = $("#device-spec-results");
+  panel.replaceChildren();
+  const props = Array.isArray(spec?.properties) ? spec.properties : [];
+  const actions = Array.isArray(spec?.actions) ? spec.actions : [];
+  panel.append(createElement("p", "extra-note",
+    (props.length + " 项属性 · " + actions.length + " 个动作")
+    + (spec?.truncated ? " · 已限制展示数量" : "")));
+  if (spec?.spec_type) panel.append(createElement("p", "extra-note", text(spec.spec_type)));
+  props.forEach((prop) => {
+    const row = createElement("div", "extra-capability");
+    const access = (text(prop.access).includes("r") ? "可读 " : "") + (text(prop.access).includes("w") ? "规格可写" : "");
+    row.append(createElement("strong", "", redact(prop.description || prop.name)),
+      createElement("small", "", [prop.name, prop.service, prop.type, access, prop.unit,
+        "SIID " + prop.siid + " / PIID " + prop.piid].filter(Boolean).join(" · ")));
+    if (Array.isArray(prop.range) && prop.range.length) {
+      row.append(createElement("small", "", "范围 / 步长：" + prop.range.join(" / ")));
+    }
+    if (Array.isArray(prop.enum) && prop.enum.length) {
+      row.append(createElement("small", "", "枚举：" + prop.enum.map((v) => text(v.value) + " " + redact(v.label)).join("、")
+        + (prop.enum_truncated ? "…" : "")));
+    }
+    panel.append(row);
+  });
+  actions.forEach((action) => {
+    const row = createElement("div", "extra-capability");
+    row.append(createElement("strong", "", redact(action.description || action.name)),
+      createElement("small", "", [action.name, action.service, "SIID " + action.siid + " / AIID " + action.aiid].filter(Boolean).join(" · ")),
+      createElement("small", "", "输入属性 ID：" + (action.in || []).join(", ") + "；输出属性 ID：" + (action.out || []).join(", ")
+        + (action.parameters_truncated ? "（已截断）" : "")));
+    panel.append(row);
+  });
+}
+
+function bindDeviceExtras(device, requestId, generation) {
+  const current = () => requestId === state.drawerRequestId && generation === state.dataGeneration;
+  const buttons = ["#device-spec-load", "#device-spec-refresh", "#device-snapshot-load", "#device-history-load", "#speaker-settings-load", "#speaker-authorize", "#speaker-send"].map((id) => $(id));
+  let busy = false;
+  let speaker = null;
+  $("#device-spec-results").replaceChildren();
+  $("#device-snapshot-results").replaceChildren();
+  setText("#device-extra-message", "");
+  const run = async (button, handler, feedback = "#device-extra-message") => {
+    if (busy || button.disabled || !current()) return;
+    busy = true;
+    buttons.forEach((item) => { item.disabled = true; });
+    setButtonLoading(button, true);
+    setText(feedback, "正在处理…");
+    try {
+      const message = await handler();
+      if (current()) setText(feedback, message || "");
+    } catch (error) {
+      if (current()) setText(feedback, getErrorMessage(error));
+    } finally {
+      if (current()) {
+        setButtonLoading(button, false);
+        busy = false;
+        updateExtraButtons();
+      }
+    }
+  };
+  const target = { alias: device.alias, did: device.did };
+  function updateExtraButtons() {
+    buttons.forEach((button) => { button.disabled = busy; });
+    buttons[5].disabled = busy || !speaker?.supported || !speaker?.account_ready || !speaker?.revision;
+    buttons[6].disabled = busy || !speaker?.authorized || !speaker?.supported;
+  }
+  function updateSpeaker(payload) {
+    speaker = payload;
+    const authorization = payload.authorized ? "当前米家账号已授权（仅管理员）"
+      : payload.supported && payload.account_ready ? "未授权" : "需登录米家账号并同步支持的型号";
+    const legacy = payload.legacy_authorized
+      ? `。通用控制 Tool 也可播报（${payload.legacy_admin_only ? "仅管理员" : "包含普通调用者"}）` : "";
+    setText("#speaker-authorization", authorization + legacy);
+    setText("#speaker-authorize", payload.authorized ? "撤销播报授权" : "授权独立播报");
+    updateExtraButtons();
+  }
+  buttons.forEach((button) => setButtonLoading(button, false));
+  $("#device-history-results").replaceChildren();
+  $("#speaker-text").value = "";
+  $("#speaker-panel").hidden = !device.speakerBroadcastSupported;
+  setText("#speaker-authorization", "请先读取当前授权");
+  setText("#speaker-authorize", "授权独立播报");
+  setText("#speaker-result", "");
+  const source = $("#device-history-source");
+  const days = $("#device-history-days");
+  let historySelection = 0;
+  const clearHistory = () => {
+    historySelection++;
+    setText("#device-history-message", "");
+    $("#device-history-results").replaceChildren();
+  };
+  source.value = "observed";
+  source.querySelector('option[value="cloud"]').disabled = !device.cloudEnergySupported;
+  const updateDays = () => {
+    days.replaceChildren();
+    const options = source.value === "cloud" ? [30, 90, 180] : [1, 7, 30];
+    options.forEach((day) => {
+      const option = createElement("option", "", "最近 " + day + " 天");
+      option.value = String(day);
+      days.append(option);
+    });
+    clearHistory();
+  };
+  source.onchange = updateDays;
+  days.onchange = clearHistory;
+  updateDays();
+  updateExtraButtons();
+  buttons[0].onclick = () => run(buttons[0], async () => {
+    const result = await apiGet(ENDPOINTS.deviceSpec, target);
+    if (current()) renderDeviceSpec(result.spec || {});
+  });
+  buttons[1].onclick = () => run(buttons[1], async () => {
+    const result = await apiPost(ENDPOINTS.refreshSpec, target);
+    if (current()) renderDeviceSpec(result.spec || {});
+  });
+  buttons[2].onclick = () => run(buttons[2], async () => {
+    const result = await apiGet(ENDPOINTS.deviceSnapshot, target);
+    if (!current()) return;
+    const panel = $("#device-snapshot-results");
+    panel.replaceChildren(createElement("p", "extra-note",
+      "历史快照 · 非实时 · " + formatTime(result.captured_at, "时间未知")));
+    Object.entries(result.states || {}).forEach(([key, value]) => {
+      const row = createElement("div", "extra-capability");
+      row.append(createElement("strong", "", redact(key)), createElement("small", "", redact(value)));
+      panel.append(row);
+    });
+  });
+  buttons[3].onclick = () => run(buttons[3], async () => {
+    const selection = historySelection;
+    const result = await apiGet(ENDPOINTS.deviceStatistics, {
+      ...target, source: source.value, days: days.value,
+    });
+    if (!current() || selection !== historySelection) return;
+    const panel = $("#device-history-results");
+    const notice = result.source === "cloud"
+      ? (result.notice || "云端月度统计")
+      : "本次运行实际读取的观测值，无后台采集；不是完整的历史曲线。";
+    panel.replaceChildren(createElement("p", "extra-note", notice));
+    const rows = Array.isArray(result.points) ? result.points : [];
+    if (!rows.length) panel.append(createElement("p", "extra-note", "所选范围暂无数据。"));
+    rows.slice().reverse().forEach((point) => {
+      const stamp = new Date(Number(point.timestamp) * 1000);
+      if (Number.isNaN(stamp.getTime())) return;
+      const row = createElement("div", "extra-capability");
+      const value = result.source === "cloud"
+        ? text(point.value) + (result.unit ? " " + result.unit : "（原始值）")
+        : Object.entries(point.values || {}).map(([key, val]) => redact(key) + ": " + redact(val)).join(" · ");
+      row.append(createElement("strong", "", formatTime(stamp.toISOString())),
+        createElement("small", "", value));
+      panel.append(row);
+    });
+  }, "#device-history-message");
+  buttons[4].onclick = () => run(buttons[4], async () => {
+    const result = await apiGet(ENDPOINTS.speakerSettings, target);
+    if (current()) updateSpeaker(result);
+  }, "#speaker-result");
+  buttons[5].onclick = () => run(buttons[5], async () => {
+    if (!speaker?.revision || !speaker?.supported) return;
+    const authorized = !speaker.authorized;
+    const confirmed = await openDialog({
+      title: authorized ? "授权小爱音箱独立播报？" : "撤销独立播报授权？",
+      message: authorized
+        ? "授权后，AstrBot 管理员和已登录管理页面可以让这台音箱朗读指定纯文本。不会授权语音控制指令。"
+        : "撤销新增独立播报入口的授权；旧版设备控制 Tool 的原有授权不变。",
+      confirmLabel: authorized ? "确认授权" : "确认撤销",
+      danger: authorized,
+    });
+    if (!confirmed || !current()) return;
+    const result = await apiPost(ENDPOINTS.speakerSettings, {
+      ...target, authorized, revision: speaker.revision, confirm: true,
+    });
+    const previous = text(result.previous_mapping_revision).trim();
+    const next = text(result.mapping_revision).trim();
+    if (generation === state.dataGeneration && previous && next && previous === state.mappingRevision) {
+      if (next !== previous) state.configGeneration += 1;
+      state.mappingRevision = next;
+    }
+    if (current()) {
+      updateSpeaker(result);
+      showToast("播报授权已保存");
+    }
+  }, "#speaker-result");
+  buttons[6].onclick = () => run(buttons[6], async () => {
+    const input = $("#speaker-text");
+    const message = input.value.trim();
+    if (!speaker?.authorized) throw new Error("请先授权该音箱播报。");
+    if (!message || Array.from(message).length > 500 || /[\u0000-\u001f\u007f-\u009f]/.test(message)) {
+      throw new Error("播报内容须为 1–500 字的单行纯文本。");
+    }
+    const confirmed = await openDialog({
+      title: "确认音箱播报？",
+      message: "这会向真实设备发送朗读请求。请确认现场人员可以听到播报内容。",
+      confirmLabel: "发送播报",
+    });
+    if (!confirmed || !current()) return;
+    const result = await apiPost(ENDPOINTS.speakerBroadcast, {
+      ...target, text: message, revision: speaker.revision, confirm: true,
+    });
+    if (!current()) return;
+    input.value = "";
+    if (result.confirmed) return "云端已确认播报请求。";
+    if (result.status === "gateway_accepted") return "网关已接收，实际播报结果未确认。";
+    return "播报结果未知，请先核对设备状态。";
+  }, "#speaker-result");
+}
+
 async function showDeviceStatus(device) {
   const savedAlias = device ? text(state.originalMappings.get(device.did)?.alias).trim() : "";
   if (!savedAlias) {
@@ -1461,6 +1798,7 @@ async function showDeviceStatus(device) {
   $(".device-drawer .icon-button").focus();
 
   const generation = state.dataGeneration;
+  bindDeviceExtras(savedDevice, requestId, generation);
   try {
     const payload = await apiGet(ENDPOINTS.deviceStatus, { alias: savedAlias, did: device.did });
     if (
@@ -1656,13 +1994,7 @@ function renderTools() {
 }
 
 function availableControlAliases() {
-  const aliases = [];
-  state.devices.forEach((device) => {
-    [device.alias, ...device.legacyMappings.map((mapping) => mapping.alias)].forEach((rawAlias) => {
-      const alias = text(rawAlias).trim();
-      if (alias && !aliases.includes(alias)) aliases.push(alias);
-    });
-  });
+  const aliases = Array.from(new Set(state.devices.flatMap(deviceAliases)));
   return aliases.sort((a, b) => a.localeCompare(b, "zh-CN"));
 }
 
@@ -2073,12 +2405,18 @@ function bindEvents() {
   $("#account-logout").addEventListener("click", logout);
   $("#sync-devices").addEventListener("click", syncDevices);
   $("#sync-scenes").addEventListener("click", syncScenes);
-  $("#review-mappings").addEventListener("click", reviewAndSaveMappings);
-  $("#save-device-mappings").addEventListener("click", reviewAndSaveMappings);
+  $("#review-mappings").addEventListener("click", () => reviewAndSaveMappings());
+  $("#save-device-mappings").addEventListener("click", () => reviewAndSaveMappings());
   $("#reset-mappings").addEventListener("click", resetMappings);
+  $("#suggest-mappings").addEventListener("click", suggestMappings);
+  $("#recognize-all-categories").addEventListener("click", () => recognizeCategories(true));
+  $("#recognize-remaining-categories").addEventListener("click", () => recognizeCategories(false));
   $("#save-tools").addEventListener("click", saveTools);
   $("#run-diagnostics").addEventListener("click", runDiagnostics);
-  $("#device-search").addEventListener("input", renderDevices);
+  $("#device-search").addEventListener("input", () => {
+    window.clearTimeout(deviceSearchTimer);
+    deviceSearchTimer = window.setTimeout(renderDevices, 150);
+  });
   $("#device-filter").addEventListener("change", renderDevices);
   $("#tool-readonly").addEventListener("change", readToolsFromForm);
   $("#tool-scenes").addEventListener("change", readToolsFromForm);
@@ -2090,20 +2428,39 @@ function bindEvents() {
   });
 
   $("#device-list").addEventListener("input", (event) => {
-    const input = event.target.closest("[data-device-alias]");
+    const input = event.target.closest("[data-device-alias], [data-legacy-alias]");
     if (!input) return;
-    const device = findDevice(input.dataset.deviceAlias);
-    if (device) device.alias = input.value;
+    const item = input.closest("[data-did]");
+    const device = findDevice(item.dataset.did);
+    if (!device) return;
+    if (input.hasAttribute("data-legacy-alias")) {
+      device.legacyMappings[Number(input.dataset.legacyAlias)].alias = input.value;
+    } else device.alias = input.value;
+    const button = $("[data-view-device-status]", item);
+    button.disabled = !deviceAliases(device).length;
+    button.title = button.disabled ? "请先填写设备别名" : "只读查看设备实时状态";
     updateDeviceValidation();
   });
   $("#device-list").addEventListener("change", (event) => {
-    const select = event.target.closest("[data-device-category]");
+    const select = event.target.closest("[data-device-category], [data-legacy-category]");
     if (!select) return;
-    const device = findDevice(select.dataset.deviceCategory);
-    if (device) device.category = select.value;
+    const device = findDevice(select.closest("[data-did]").dataset.did);
+    if (!device) return;
+    if (select.hasAttribute("data-legacy-category")) {
+      device.legacyMappings[Number(select.dataset.legacyCategory)].category = select.value;
+    } else device.category = select.value;
     updateMappingDock();
   });
   $("#device-list").addEventListener("click", (event) => {
+    const remove = event.target.closest("[data-remove-legacy-alias]");
+    if (remove) {
+      const device = findDevice(remove.closest("[data-did]").dataset.did);
+      if (device) {
+        device.legacyMappings.splice(Number(remove.dataset.removeLegacyAlias), 1);
+        renderDevices();
+      }
+      return;
+    }
     const button = event.target.closest("[data-view-device-status]");
     if (!button) return;
     showDeviceStatus(findDevice(button.dataset.viewDeviceStatus));

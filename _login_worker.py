@@ -1,12 +1,17 @@
 # -*- coding: utf-8 -*-
 import base64
+from functools import partial
 import sys
 import os
 import stat
 from pathlib import Path
 from urllib import parse
 
-from _upstream_logs import silence_mijiaapi_logs
+if __name__ == "__main__" and sys.flags.safe_path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from _upstream_logs import silence_mijiaapi_logs  # noqa: E402
+from _auth_storage import is_link_or_reparse_point, save_auth_data  # noqa: E402
 
 WORKER_QR_PAYLOAD_START = "[WORKER_QR_LOGIN_URL]"
 WORKER_QR_PAYLOAD_END = "[/WORKER_QR_LOGIN_URL]"
@@ -26,25 +31,6 @@ except (ImportError, OSError) as e:
     sys.exit(1)
 
 silence_mijiaapi_logs()
-
-
-def is_link_or_reparse_point(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    if os.name != "nt":
-        return False
-    try:
-        attributes = getattr(path.lstat(), "st_file_attributes", 0)
-    except OSError:
-        return False
-    if not isinstance(attributes, int):
-        return False
-    reparse_flag = getattr(
-        stat,
-        "FILE_ATTRIBUTE_REPARSE_POINT",
-        0x0400,
-    )
-    return bool(attributes & reparse_flag)
 
 
 def _validated_login_url(value: object) -> str:
@@ -135,6 +121,7 @@ def main():
         ):
             raise RuntimeError("凭证目录权限加固未生效")
         api = mijiaAPI(auth_path)
+        api._save_auth_data = partial(save_auth_data, api)
         print("[WORKER] API 实例已创建，正在请求小米服务器...", flush=True)
         _login_with_direct_qr(api)
         if is_link_or_reparse_point(auth_file) or not auth_file.is_file():

@@ -1,6 +1,8 @@
 """使用独立进程和真实固定依赖验证日志静默与登录协议。"""
 
 import os
+import ast
+import importlib.resources
 import subprocess
 import sys
 import textwrap
@@ -36,6 +38,18 @@ for module in (apis, devices, upstream_logs):
 
 
 class UpstreamLogPrivacyTests(unittest.TestCase):
+    def test_fixed_sdk_module_sources_that_import_the_logger_are_accounted_for(self):
+        loc = importlib.resources.files("mijiaAPI")
+        imports = {
+            module.name for module in loc.iterdir() if module.name.endswith(".py")
+            and any(
+                isinstance(node, ast.ImportFrom) and node.module == "logger"
+                and any(alias.name == "logger" for alias in node.names)
+                for node in ast.walk(ast.parse(module.read_text(encoding="utf-8")))
+            )
+        }
+        self.assertEqual(imports, {"apis.py", "devices.py", "mcp_server.py"})
+
     def run_isolated(self, source):
         environment = os.environ.copy()
         environment["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -72,6 +86,7 @@ class UpstreamLogPrivacyTests(unittest.TestCase):
 
             client = importlib.import_module(package.__name__ + ".mihome_client")
             assert client.logger is astrbot_api.logger
+            assert "mijiaAPI.mcp_server" not in sys.modules
             with tempfile.TemporaryDirectory() as directory:
                 auth_path = Path(directory) / "auth.json"
                 api = client.mijiaAPI(str(auth_path))

@@ -1,0 +1,529 @@
+{
+  "type": "urn:miot-spec-v2:device:outlet:0000A002:cuco-v3:1",
+  "description": "Outlet",
+  "services": [
+    {
+      "iid": 1,
+      "type": "urn:miot-spec-v2:service:device-information:00007801:cuco-v3:1",
+      "description": "Device Information",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:miot-spec-v2:property:manufacturer:00000001:cuco-v3:1",
+          "description": "Device Manufacturer",
+          "format": "string",
+          "access": [
+            "read"
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:miot-spec-v2:property:model:00000002:cuco-v3:1",
+          "description": "Device Model",
+          "format": "string",
+          "access": [
+            "read"
+          ]
+        },
+        {
+          "iid": 3,
+          "type": "urn:miot-spec-v2:property:serial-number:00000003:cuco-v3:1",
+          "description": "Device ID",
+          "format": "string",
+          "access": [
+            "read"
+          ]
+        },
+        {
+          "iid": 4,
+          "type": "urn:miot-spec-v2:property:firmware-revision:00000005:cuco-v3:1",
+          "description": "Current Firmware Version",
+          "format": "string",
+          "access": [
+            "read"
+          ]
+        },
+        {
+          "iid": 5,
+          "type": "urn:miot-spec-v2:property:serial-no:000000FF:cuco-v3:1",
+          "description": "Serial Number",
+          "format": "string",
+          "access": [
+            "read",
+            "notify"
+          ]
+        }
+      ]
+    },
+    {
+      "iid": 2,
+      "type": "urn:miot-spec-v2:service:switch:0000780C:cuco-v3:1",
+      "description": "Switch",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:miot-spec-v2:property:on:00000006:cuco-v3:1",
+          "description": "Switch Status",
+          "format": "bool",
+          "access": [
+            "read",
+            "write",
+            "notify"
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:miot-spec-v2:property:default-power-on-state:00000105:cuco-v3:1",
+          "description": "Default Power On State",
+          "format": "uint8",
+          "access": [
+            "read",
+            "write",
+            "notify"
+          ],
+          "value-range": [
+            0,
+            2,
+            1
+          ]
+        },
+        {
+          "iid": 3,
+          "type": "urn:miot-spec-v2:property:fault:00000009:cuco-v3:1",
+          "description": "Device Fault",
+          "format": "uint8",
+          "access": [
+            "read",
+            "notify"
+          ],
+          "value-list": [
+            {
+              "value": 0,
+              "description": "No Faults"
+            },
+            {
+              "value": 1,
+              "description": "Over Temperature"
+            },
+            {
+              "value": 2,
+              "description": "Overload"
+            }
+          ]
+        }
+      ],
+      "actions": [
+        {
+          "iid": 1,
+          "type": "urn:miot-spec-v2:action:toggle:00002811:cuco-v3:1",
+          "description": "Toggle",
+          "in": [],
+          "out": []
+        }
+      ]
+    },
+    {
+      "iid": 7,
+      "type": "urn:miot-spec-v2:service:physical-controls-locked:00007807:cuco-v3:1",
+      "description": "Physical Control Locked",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:miot-spec-v2:property:physical-controls-locked:0000001D:cuco-v3:1",
+          "description": "Physical Control Locked",
+          "format": "bool",
+          "access": [
+            "read",
+            "write",
+            "notify"
+          ]
+        }
+      ]
+    },
+    {
+      "iid": 11,
+      "type": "urn:miot-spec-v2:service:power-consumption:0000780E:cuco-v3:1",
+      "description": "Power Consumption",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:miot-spec-v2:property:power-consumption:0000002F:cuco-v3:1",
+          "description": "Power Consumption",
+          "format": "uint16",
+          "access": [
+            "read",
+            "notify"
+          ],
+          "value-range": [
+            0,
+            65535,
+            1
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:miot-spec-v2:property:electric-power:00000066:cuco-v3:1",
+          "description": "Electric Power",
+          "format": "float",
+          "access": [
+            "read",
+            "notify"
+          ],
+          "unit": "watt",
+          "value-range": [
+            0,
+            10000,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "iid": 13,
+      "type": "urn:miot-spec-v2:service:indicator-light:00007803:cuco-v3:1",
+      "description": "Indicator Light",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:miot-spec-v2:property:on:00000006:cuco-v3:1",
+          "description": "Switch Status",
+          "format": "bool",
+          "access": [
+            "read",
+            "write",
+            "notify"
+          ]
+        }
+      ]
+    },
+    {
+      "iid": 3,
+      "type": "urn:cuco-spec:service:indicator-light:00007801:cuco-v3:1",
+      "description": "indicator-light",
+      "properties": [
+        {
+          "iid": 2,
+          "type": "urn:cuco-spec:property:mode:00000002:cuco-v3:1",
+          "description": "mode",
+          "format": "bool",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ]
+        },
+        {
+          "iid": 3,
+          "type": "urn:cuco-spec:property:start-time:00000003:cuco-v3:1",
+          "description": "start-time",
+          "format": "uint16",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "unit": "minutes",
+          "value-range": [
+            0,
+            1440,
+            1
+          ]
+        },
+        {
+          "iid": 4,
+          "type": "urn:cuco-spec:property:end-time:00000004:cuco-v3:1",
+          "description": "end-time",
+          "format": "uint16",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "unit": "minutes",
+          "value-range": [
+            0,
+            1440,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "iid": 4,
+      "type": "urn:cuco-spec:service:charging-protection:00007802:cuco-v3:1",
+      "description": "charging-protection",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:cuco-spec:property:on:00000001:cuco-v3:1",
+          "description": "on",
+          "format": "bool",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:cuco-spec:property:power:00000002:cuco-v3:1",
+          "description": "power",
+          "format": "uint8",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "value-range": [
+            2,
+            10,
+            1
+          ]
+        },
+        {
+          "iid": 3,
+          "type": "urn:cuco-spec:property:protect-time:00000003:cuco-v3:1",
+          "description": "protect-time",
+          "format": "uint8",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "unit": "minutes",
+          "value-range": [
+            1,
+            10,
+            1
+          ]
+        }
+      ]
+    },
+    {
+      "iid": 5,
+      "type": "urn:cuco-spec:service:cycle:00007803:cuco-v3:1",
+      "description": "cycle",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:cuco-spec:property:status:00000001:cuco-v3:1",
+          "description": "status",
+          "format": "bool",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:cuco-spec:property:data-value:00000002:cuco-v3:1",
+          "description": "data-value",
+          "format": "string",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ]
+        }
+      ]
+    },
+    {
+      "iid": 8,
+      "type": "urn:cuco-spec:service:quick-countdown:00007805:cuco-v3:1",
+      "description": "quick-countdown",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:cuco-spec:property:on:00000001:cuco-v3:1",
+          "description": "on",
+          "format": "bool",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:cuco-spec:property:duration:00000002:cuco-v3:1",
+          "description": "duration",
+          "format": "uint16",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "unit": "minutes",
+          "value-range": [
+            0,
+            1440,
+            1
+          ]
+        },
+        {
+          "iid": 3,
+          "type": "urn:cuco-spec:property:left-time:00000003:cuco-v3:1",
+          "description": "left-time",
+          "format": "uint16",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "unit": "minutes",
+          "value-range": [
+            0,
+            1440,
+            1
+          ]
+        }
+      ],
+      "events": [
+        {
+          "iid": 1,
+          "type": "urn:cuco-spec:event:open-event:00005001:cuco-v3:1",
+          "description": "open-event",
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "iid": 9,
+      "type": "urn:cuco-spec:service:max-power-limit:00007806:cuco-v3:1",
+      "description": "max-power-limit",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:cuco-spec:property:on:00000001:cuco-v3:1",
+          "description": "on",
+          "format": "bool",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:cuco-spec:property:power:00000002:cuco-v3:1",
+          "description": "power",
+          "format": "uint16",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "unit": "watt",
+          "value-range": [
+            1500,
+            2500,
+            100
+          ]
+        }
+      ]
+    },
+    {
+      "iid": 10,
+      "type": "urn:cuco-spec:service:over-use-ele-alert:00007807:cuco-v3:1",
+      "description": "over-use-ele-alert",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:cuco-spec:property:on:00000001:cuco-v3:1",
+          "description": "on",
+          "format": "bool",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:cuco-spec:property:over-ele-day:00000002:cuco-v3:1",
+          "description": "over-ele-day",
+          "format": "uint16",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "value-range": [
+            1,
+            60,
+            1
+          ]
+        },
+        {
+          "iid": 3,
+          "type": "urn:cuco-spec:property:over-ele-month:00000003:cuco-v3:1",
+          "description": "over-ele-month",
+          "format": "uint16",
+          "access": [
+            "read",
+            "notify",
+            "write"
+          ],
+          "value-range": [
+            20,
+            1800,
+            20
+          ]
+        }
+      ],
+      "events": [
+        {
+          "iid": 1,
+          "type": "urn:cuco-spec:event:over-day-push:00005001:cuco-v3:1",
+          "description": "over-day-push",
+          "arguments": []
+        },
+        {
+          "iid": 2,
+          "type": "urn:cuco-spec:event:over-month-push:00005002:cuco-v3:1",
+          "description": "over-month-push",
+          "arguments": []
+        }
+      ]
+    },
+    {
+      "iid": 12,
+      "type": "urn:cuco-spec:service:on-off-count:00007804:cuco-v3:1",
+      "description": "on-off-count",
+      "properties": [
+        {
+          "iid": 1,
+          "type": "urn:cuco-spec:property:on-off-count:00000001:cuco-v3:1",
+          "description": "on-off-count",
+          "format": "uint8",
+          "access": [
+            "read",
+            "notify"
+          ],
+          "value-range": [
+            0,
+            255,
+            1
+          ]
+        },
+        {
+          "iid": 2,
+          "type": "urn:cuco-spec:property:temperature:00000002:cuco-v3:1",
+          "description": "temperature",
+          "format": "uint8",
+          "access": [
+            "read",
+            "notify"
+          ],
+          "unit": "celsius",
+          "value-range": [
+            0,
+            150,
+            1
+          ]
+        }
+      ]
+    }
+  ]
+}

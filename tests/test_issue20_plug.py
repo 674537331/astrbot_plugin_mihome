@@ -3,7 +3,10 @@
 import __future__
 import asyncio
 import ast
+import importlib
 import json
+import tempfile
+from pathlib import Path
 import re
 import shlex
 import types
@@ -16,7 +19,7 @@ from test_control_tools import (
 )
 
 
-SPEC_PATH = ROOT / "tests" / "fixtures" / "cuco_plug_v3_spec.json"
+SPEC_PATH = ROOT / "tests" / "fixtures" / "miot-v2" / "cuco-plug-v3.json"
 
 
 def load_plugin_class():
@@ -27,7 +30,10 @@ def load_plugin_class():
     plugin_class.bases = []
     for node in plugin_class.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            node.decorator_list = []
+            node.decorator_list = [
+                decorator for decorator in node.decorator_list
+                if isinstance(decorator, ast.Name) and decorator.id == "staticmethod"
+            ]
     readonly_categories = next(
         node for node in tree.body
         if isinstance(node, ast.Assign)
@@ -37,6 +43,7 @@ def load_plugin_class():
     namespace = {
         **vars(profiles), **vars(client_module),
         "json": json, "re": re, "shlex": shlex, "datetime": datetime,
+        "DeviceCatalog": control_module.DeviceCatalog,
         "is_denied_device_action": control_module.is_denied_device_action,
     }
     exec(compile(
@@ -49,23 +56,33 @@ def load_plugin_class():
 class PlugIntegrationTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
-        cls.spec = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+        document = json.loads(SPEC_PATH.read_text(encoding="utf-8"))
+        cls.urn = document["type"]
+        adapter = importlib.import_module(f"{client_module.__package__}._miot_spec_v2")
+        cls.spec = adapter.normalize_spec(cls.urn, document)
         cls.plugin_class = load_plugin_class()
 
     def build_client(self, *, energy=123, power=18.75, failed_energy=False):
         state = {"did_to_model": {"test-plug": "cuco.plug.v3"}}
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        root = Path(directory.name)
+        (root / client_module.miot_cache_filename(self.urn)).write_text(
+            json.dumps(self.spec), encoding="utf-8",
+        )
         client = object.__new__(client_module.MiHomeClient)
         client._login_status = client_module.LOGIN_IDLE
         client._api_lock = asyncio.Lock()
         client.data_manager = types.SimpleNamespace(
             auth_exists=lambda: True,
+            get_auth_path=lambda: str(root / "auth.json"),
             load_state=lambda: state,
             update_state=lambda **_values: True,
         )
         values = {
-            "on": True, "electric-power": power, "power-consumption": energy,
+            "on-2": True, "electric-power": power, "power-consumption": energy,
             "temperature": 32, "fault": 0, "physical-controls-locked": False,
-            "indicator-light-on": True, "default-power-on-state": 0,
+            "on-13": True, "default-power-on-state": 0,
         }
         response = []
         for prop in self.spec["properties"]:
@@ -78,12 +95,12 @@ class PlugIntegrationTests(unittest.IsolatedAsyncioTestCase):
         client.api = types.SimpleNamespace(
             get_devices_list=MagicMock(return_value=[{
                 "did": "test-plug", "model": "cuco.plug.v3", "name": "米家智能插座3",
+                "spec_type": self.urn,
             }]),
             get_devices_prop=MagicMock(return_value=list(reversed(response))),
             set_devices_prop=MagicMock(return_value={"code": 0}),
             run_action=MagicMock(return_value={"code": 0}),
         )
-        client._load_or_fetch_device_spec = MagicMock(return_value=self.spec)
         return client
 
     def build_plugin(self):

@@ -5,9 +5,10 @@
     "editor_mode": true,
     "editor_language": "json",
     "editor_theme": "vs-dark",
-    "obvious_hint": true,
+    "obvious_hint": false,
     "default": "{}",
-    "hint": "推荐在插件详情页打开“米家管理”，同步设备后可视化配置别名。此处保留为高级兼容入口：请填写合法 JSON，键(Key)是设备别名，值(Value)是设备 DID；这里填写的是 DID，不是 model。"
+    "hint": "由米家管理页面维护；保留原配置键和 JSON 格式，用于已有配置兼容。",
+    "invisible": true
   },
   "device_category_map": {
     "description": "设备类别映射（按别名）非必选项",
@@ -15,9 +16,10 @@
     "editor_mode": true,
     "editor_language": "json",
     "editor_theme": "vs-dark",
-    "obvious_hint": true,
+    "obvious_hint": false,
     "default": "{}",
-    "hint": "推荐在插件详情页打开“米家管理”，通过下拉菜单选择类别。此处保留为高级兼容入口：键(Key)必须与 device_map 中的设备别名完全一致；值(Value)须为插件支持的合法类别。"
+    "hint": "由米家管理页面维护；保留原配置键和 JSON 格式，用于已有配置兼容。",
+    "invisible": true
   },
   "scene_tool": {
     "description": "米家场景 LLM Tool 配置",
@@ -27,13 +29,13 @@
       "enable": {
         "description": "是否启用米家场景 LLM Tool",
         "type": "bool",
-        "default": false,
+        "default": null,
         "hint": "开启后，大模型可调用米家场景相关工具。仅开放场景列表读取与场景执行，不开放设备属性控制、设备动作控制等高风险能力。"
       },
       "admin_only": {
         "description": "场景 LLM Tool 是否仅管理员可调用",
         "type": "bool",
-        "default": true,
+        "default": null,
         "hint": "开启后，list_cached_mihome_scenes 与 execute_mihome_scene 两个场景工具仅 AstrBot 管理员可用。建议保持开启。"
       }
     }
@@ -83,5 +85,31 @@
     "type": "bool",
     "default": false,
     "hint": "开启后，大模型可调用米家设备只读查询工具。该工具限定于从 device_map 的已配置别名中检索设备并实时读取状态。"
+  },
+  "speaker_tool": {
+    "description": "独立小爱文本播报授权（由米家管理维护）",
+    "type": "object",
+    "invisible": true,
+    "items": {
+      "enable": {
+        "description": "是否允许独立播报",
+        "type": "bool",
+        "default": false
+      },
+      "account": {
+        "description": "独立播报授权所属米家账号的本地指纹",
+        "type": "string",
+        "default": "",
+        "invisible": true
+      },
+      "allowed_devices": {
+        "description": "已明确授权的音箱 DID 白名单",
+        "type": "list",
+        "default": [],
+        "items": {
+          "type": "string"
+        }
+      }
+    }
   }
 }

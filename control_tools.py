@@ -9,13 +9,14 @@
 import asyncio
 import json
 import math
+import re
 import time
 from typing import Any, Dict, List, Optional
 
 from astrbot.api import logger
 
+from .device_catalog import DeviceBinding, DeviceCatalog
 from .device_profiles import (
-    CATEGORY_NONE,
     get_device_action_map,
     get_device_detail_actions,
     get_device_detail_readable_keys,
@@ -29,13 +30,16 @@ from .device_profiles import (
     get_device_val_map,
     get_reverse_action_map as get_device_reverse_action_map,
     get_reverse_prop_map as get_device_reverse_prop_map,
-    normalize_category,
-    resolve_effective_category,
 )
+from ._miot_spec_v2 import denied_action_name
+from .speaker_policy import broadcast_failure
 from .mihome_client import (
+    ControlOutcome,
     MiHomeAuthError,
     MiHomeClientError,
     MiHomeControlError,
+    MiHomeCredentialStorageError,
+    MiHomeSpecError,
 )
 
 
@@ -45,18 +49,12 @@ MAX_TEXT_PARAMETER_LENGTH = 500
 MAX_PROPERTY_VALUE_LENGTH = 256
 CONTROL_COOLDOWN_SECONDS = 3.0
 MAX_COOLDOWN_TRACKED_DEVICES = 256
-DENIED_CROSS_DEVICE_ACTIONS = frozenset(
-    {
-        "execute-text-directive",
-        "tv-switchon",
-    }
-)
 
 
 def is_denied_device_action(action: Any) -> bool:
     """统一拦截可把指令转发到其他设备的高风险动作。"""
 
-    return str(action or "").strip().lower() in DENIED_CROSS_DEVICE_ACTIONS
+    return denied_action_name(action)
 
 
 # 只有 @Siq5005 在 PR #13 中提供过实机数据的精确型号才开放带参动作。
@@ -89,6 +87,39 @@ _SENSITIVE_CAPABILITY_PARTS = {
 }
 
 
+def scene_tool_settings(config: Any) -> dict:
+    raw = config.get("scene_tool")
+    if not isinstance(raw, dict):
+        raw = {}
+    enabled = raw.get("enable")
+    admin_only = raw.get("admin_only")
+    return {
+        "enable": (config.get("enable_scene_tool") if enabled is None else enabled) is True,
+        "admin_only": (config.get("scene_tool_admin_only") if admin_only is None else admin_only) is not False,
+    }
+
+
+def control_tool_settings(config: Any) -> dict:
+    raw = config.get("control_tool")
+    if not isinstance(raw, dict):
+        raw = {}
+    allowed = raw.get("allowed_devices", [])
+    if isinstance(allowed, str) and len(allowed) <= 65536:
+        try:
+            allowed = json.loads(allowed)
+        except (ValueError, RecursionError):
+            allowed = []
+    aliases = dict.fromkeys(
+        value.strip() for value in (allowed if isinstance(allowed, list) else [])
+        if isinstance(value, str) and value.strip() and len(value) <= 128
+    )
+    return {
+        "enable": raw.get("enable") is True,
+        "admin_only": raw.get("admin_only") is not False,
+        "allowed_devices": list(aliases)[:500],
+    }
+
+
 class MiHomeControlTools:
     """为主插件提供可测试的 Tool 业务逻辑。"""
 
@@ -102,29 +133,18 @@ class MiHomeControlTools:
         if value is None:
             return [], ""
         if isinstance(value, str):
+            if len(value) > 65536:
+                return None, f"{field_name} 的 JSON 内容过长。"
             try:
                 value = json.loads(value)
-            except json.JSONDecodeError:
+            except (ValueError, RecursionError):
                 return None, f"{field_name} 必须是数组，旧版 JSON 字符串也必须是合法数组。"
         if not isinstance(value, list):
             return None, f"{field_name} 必须是数组。"
         return value, ""
 
     def settings(self) -> Dict[str, Any]:
-        raw = self.plugin.config.get("control_tool", {})
-        if not isinstance(raw, dict):
-            raw = {}
-        allowed, _error = self._parse_array(raw.get("allowed_devices", []), "allowed_devices")
-        allowed_aliases = []
-        for value in allowed or []:
-            alias = str(value or "").strip()
-            if alias and alias not in allowed_aliases:
-                allowed_aliases.append(alias)
-        return {
-            "enable": bool(raw.get("enable", False)),
-            "admin_only": bool(raw.get("admin_only", True)),
-            "allowed_devices": allowed_aliases,
-        }
+        return control_tool_settings(self.plugin.config)
 
     def check_access(self, event: Any) -> Optional[str]:
         settings = self.settings()
@@ -140,41 +160,35 @@ class MiHomeControlTools:
         self,
         alias: str,
     ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
-        alias = str(alias or "").strip()
-        if not alias:
-            return None, "device_alias 不能为空。"
+        if not isinstance(alias, str) or not alias.strip() or len(alias) > 128:
+            return None, "请提供有效的设备别名。"
+        alias = alias.strip()
 
         settings = self.settings()
         if alias not in settings["allowed_devices"]:
             return None, f"设备“{alias}”不在控制 Tool 白名单中。"
 
-        device_map = self.plugin._parse_device_map()
-        if alias not in device_map:
+        catalog = DeviceCatalog(self.plugin.config, self.plugin.data_manager.load_state)
+        if alias not in catalog.device_map:
             return None, f"设备白名单中的别名“{alias}”没有有效 DID 映射，请在管理页面修复。"
 
-        did = device_map[alias]
-        configured_category = normalize_category(
-            self.plugin._parse_category_map().get(alias, CATEGORY_NONE)
-        )
-        model = self.plugin._get_model_by_did(did)
-        effective_category = resolve_effective_category(
-            model=model,
-            category=configured_category,
-        )
-        is_ir = self._is_ir_device(did, model)
+        return self._device_descriptor(catalog.binding(alias)), None
+
+    def _device_descriptor(self, binding: DeviceBinding) -> dict:
+        did, model = binding.device.did, binding.device.model
         # 手工类别映射可继续服务人工命令和状态展示，但不能替代精确型号画像
         # 成为 LLM 物理控制的授权依据。
         profile = get_model_profile(model)
         return {
-            "alias": alias,
+            "alias": binding.alias,
             "did": did,
             "model": model,
-            "configured_category": configured_category,
-            "category": effective_category,
-            "is_ir": is_ir,
+            "configured_category": binding.configured_category,
+            "category": binding.effective_category,
+            "is_ir": self._is_ir_device(did, model),
             "has_static_profile": bool(profile),
             "allow_llm_control": profile.get("allow_llm_control", True),
-        }, None
+        }
 
     @staticmethod
     def _is_ir_device(did: str, model: str) -> bool:
@@ -189,28 +203,29 @@ class MiHomeControlTools:
             [],
         )
 
+    @staticmethod
+    def _writable_controls(device: Dict[str, Any]) -> tuple[list[str], list[str], str]:
+        if device["is_ir"]:
+            return [], [], "红外设备不开放直接控制，请改用米家场景。"
+        if not device["allow_llm_control"]:
+            return [], [], "该设备的属性控制仅供管理员手动操作。"
+        if not device["has_static_profile"]:
+            return [], [], "未配置受信任的型号或类别画像；动态发现结果仅供检查。"
+        model = device["model"]
+        category = device["category"]
+        writable_keys = get_device_detail_writable_keys(model=model, category=category)
+        action_keys = [
+            action for action in get_device_detail_actions(model=model, category=category)
+            if not is_denied_device_action(action)
+        ]
+        reason = "" if writable_keys or action_keys else "当前静态画像没有可写属性或动作。"
+        return writable_keys, action_keys, reason
+
     def _aggregate_capabilities(self, device: Dict[str, Any]) -> Dict[str, Any]:
         model = device["model"]
         category = device["category"]
-        writable_keys = get_device_detail_writable_keys(
-            model=model,
-            category=category,
-        )
-        readable_keys = get_device_detail_readable_keys(
-            model=model,
-            category=category,
-        )
-        action_keys = [
-            action
-            for action in get_device_detail_actions(
-                model=model,
-                category=category,
-            )
-            if not is_denied_device_action(action)
-        ]
-        if not device["allow_llm_control"]:
-            writable_keys = []
-            action_keys = []
+        writable_keys, action_keys, unsupported_reason = self._writable_controls(device)
+        readable_keys = get_device_detail_readable_keys(model=model, category=category)
         reverse_props = get_device_reverse_prop_map(model=model, category=category)
         reverse_actions = get_device_reverse_action_map(
             model=model,
@@ -244,16 +259,11 @@ class MiHomeControlTools:
                 item["parameters"] = schema
             actions.append(item)
 
-        direct_control_supported = bool(
-            device["has_static_profile"]
-            and not device["is_ir"]
-            and (writable or actions)
-        )
         result: Dict[str, Any] = {
             "alias": device["alias"],
             "model": model or "未知",
             "category": category,
-            "direct_control_supported": direct_control_supported,
+            "direct_control_supported": bool(writable or actions),
             "writable_properties": writable,
             "readable_properties": [
                 {"key": key, "name": display_map.get(key, key)}
@@ -261,33 +271,27 @@ class MiHomeControlTools:
             ],
             "actions": actions,
         }
-        if device["is_ir"]:
-            result["unsupported_reason"] = "红外设备不开放直接控制，请改用米家场景。"
-        elif not device["allow_llm_control"]:
-            result["unsupported_reason"] = "该设备的属性控制仅供管理员手动操作。"
-        elif not device["has_static_profile"]:
-            result["unsupported_reason"] = (
-                "未配置受信任的型号或类别画像；动态发现结果仅供检查。"
-            )
-        elif not writable and not actions:
-            result["unsupported_reason"] = "当前静态画像没有可写属性或动作。"
+        if unsupported_reason:
+            result["unsupported_reason"] = unsupported_reason
         return result
 
     @staticmethod
     def _safe_observed_capabilities(payload: Dict[str, Any]) -> Dict[str, Any]:
         if payload.get("__error__"):
-            return {"error": str(payload["__error__"])}
+            return {"error": "动态能力读取失败"}
 
         def safe_keys(field: str) -> List[str]:
             result = []
             for raw in payload.get(field, []):
                 key = str(raw or "").strip()
                 lowered = key.lower()
-                if not key or any(part in lowered for part in _SENSITIVE_CAPABILITY_PARTS):
+                if (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,100}", key)
+                        or any(part in lowered for part in _SENSITIVE_CAPABILITY_PARTS)
+                        or denied_action_name(key)):
                     continue
                 if key not in result:
                     result.append(key)
-                if len(result) >= 100:
+                if len(result) >= 32:
                     break
             return result
 
@@ -298,40 +302,40 @@ class MiHomeControlTools:
             "notice": "云端发现结果只用于诊断，可控制白名单须由管理员显式配置。",
         }
 
-    async def list_devices(self, event: Any) -> str:
+    async def list_devices(self, event: Any, offset: int = 0, limit: int = 50, query: str = "") -> str:
         denied = self.check_access(event)
         if denied:
             return denied
 
+        if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50 or not isinstance(query, str) or len(query) > 100:
+            return "分页参数无效：offset >= 0，limit 为 1–50，query 最长 100 字。"
+        aliases = [alias for alias in self.settings()["allowed_devices"] if query.casefold() in alias.casefold()]
+        catalog = DeviceCatalog(self.plugin.config, self.plugin.data_manager.load_state)
         rows = []
-        for alias in self.settings()["allowed_devices"]:
-            device, error = self._resolve_allowed_device(alias)
-            if error or not device:
-                rows.append({"alias": alias, "available": False, "reason": error})
+        for alias in aliases[offset:offset + limit]:
+            if alias not in catalog.device_map:
+                rows.append({"alias": alias, "available": False, "reason": "设备别名缺少有效映射"})
                 continue
-            capabilities = self._aggregate_capabilities(device)
+            binding = catalog.binding(alias)
+            device = self._device_descriptor(binding)
+            writable_keys, action_keys, reason = self._writable_controls(device)
             rows.append(
                 {
                     "alias": alias,
-                    "model": capabilities["model"],
-                    "category": capabilities["category"],
-                    "direct_control_supported": capabilities[
-                        "direct_control_supported"
-                    ],
-                    "writable_property_count": len(
-                        capabilities["writable_properties"]
-                    ),
-                    "action_count": len(capabilities["actions"]),
-                    **(
-                        {"reason": capabilities["unsupported_reason"]}
-                        if capabilities.get("unsupported_reason")
-                        else {}
-                    ),
+                    "model": device["model"] or "未知",
+                    "category": device["category"],
+                    "spec_identity": "synced" if binding.device.miot_type else "not_synced",
+                    "direct_control_supported": bool(writable_keys or action_keys),
+                    "writable_property_count": len(writable_keys),
+                    "action_count": len(action_keys),
+                    **({"reason": reason} if reason else {}),
                 }
             )
         return json.dumps(
             {
                 "devices": rows,
+                "total": len(aliases),
+                "next_offset": offset + limit if offset + limit < len(aliases) else None,
                 "notice": "仅列出管理员配置的控制白名单；结果不包含 DID。",
             },
             ensure_ascii=False,
@@ -351,6 +355,8 @@ class MiHomeControlTools:
             result["observed_capabilities"] = self._safe_observed_capabilities(
                 observed
             )
+            if observed.get("__error__"):
+                result["direct_control_supported"] = False
         except Exception as exc:
             logger.warning(
                 f"[MiHome] Tool 能力检查失败: {type(exc).__name__}"
@@ -368,13 +374,8 @@ class MiHomeControlTools:
         self,
         device: Dict[str, Any],
     ) -> Optional[str]:
-        capabilities = self._aggregate_capabilities(device)
-        if capabilities["direct_control_supported"]:
-            return None
-        return str(
-            capabilities.get("unsupported_reason")
-            or "该设备当前不支持直接控制。"
-        )
+        _, _, unsupported_reason = self._writable_controls(device)
+        return unsupported_reason or None
 
     def _reserve_execution(
         self,
@@ -514,14 +515,32 @@ class MiHomeControlTools:
     def _format_client_error(error: Exception) -> str:
         if isinstance(error, MiHomeAuthError):
             return "米家登录已失效，请管理员重新登录。"
+        if isinstance(error, (MiHomeSpecError, MiHomeCredentialStorageError)):
+            return str(error)
+        if isinstance(error, ValueError):
+            return "属性值或输入格式与当前设备规格不匹配。"
         if isinstance(error, MiHomeControlError):
             reason = str(error)
+            if reason in {"device_model_changed", "control_target_changed"}:
+                return "设备型号、规格或账号会话已变更，请重新同步并核查白名单。"
+            if reason == "control_permission_changed":
+                return "该设备的控制授权或别名绑定已变更。"
+            if reason == "operation_outcome_unknown":
+                return "派发后结果未知。请核对设备状态，再决定是否重新操作。"
+            if reason == "cloud_no_response":
+                return "米家云端没有返回有效数据，结果未知。请先核对设备状态。"
+            if reason in {"action_requires_parameters", "action_signature_mismatch"}:
+                return "当前设备动作规格要求匹配的输入参数。"
+            if reason == "duplicate_property_identity":
+                return "同一批次中的属性名指向同一个设备属性，请保留一项。"
+            if reason in {"speaker_rate_limited", "speaker_schema_mismatch", "speaker_unsupported_model"}:
+                return broadcast_failure(reason)[1]
+            if reason == "cross_device_action_denied":
+                return "该动作涉及跨设备指令，未下发。"
             if reason == "device_not_found":
                 return "米家云端找不到该设备。"
             if reason == "device_directory_error":
                 return "米家设备列表响应异常，请稍后重新同步。"
-            if reason == "cloud_no_response":
-                return "米家云端没有返回有效数据，请稍后重试。"
             if reason.startswith("cloud_rejected:"):
                 return "米家云端或设备拒绝了这项操作。"
             if reason.startswith("action_not_found:"):
@@ -537,11 +556,18 @@ class MiHomeControlTools:
             return "米家 API 或网络异常，请稍后重试。"
         return "插件内部执行异常。"
 
+    def _authorization_unchanged(self, event: Any, device: dict) -> bool:
+        if self.check_access(event):
+            return False
+        current, error = self._resolve_allowed_device(device["alias"])
+        return not error and current == device and not self._ensure_direct_control(current)
+
     async def control_device(
         self,
         event: Any,
         alias: str,
         operations: Any,
+        verify_state: bool = False,
     ) -> str:
         denied = self.check_access(event)
         if denied:
@@ -586,6 +612,8 @@ class MiHomeControlTools:
             seen_properties.add(item["property"])
             translated.append(item)
 
+        if type(verify_state) is not bool:
+            return "verify_state 必须为布尔值。"
         if self._execution_lock.locked():
             return "已有米家设备控制任务正在执行，请等待完成后再试。"
         async with self._execution_lock:
@@ -596,33 +624,73 @@ class MiHomeControlTools:
             if rate_limit_error:
                 return rate_limit_error
 
+            try:
+                plans = await self.plugin.client.preflight_properties(
+                    device["did"], translated, expected_model=device["model"],
+                )
+                if len(plans) != len(translated):
+                    raise ValueError("incomplete preflight")
+            except Exception as exc:
+                return "批次预校验失败，未下发任何控制。" + self._format_client_error(exc)
             results = []
-            for item in translated:
+            pending_readbacks = []
+            def authorized() -> bool:
+                return self._authorization_unchanged(event, device)
+
+            for index, (item, plan) in enumerate(zip(translated, plans)):
+                stop_reason = ""
                 try:
-                    confirmed = await self.plugin.client.set_property(
+                    if not authorized():
+                        raise MiHomeControlError("control_permission_changed")
+                    outcome = await self.plugin.client.set_property(
                         device["did"],
                         item["property"],
                         item["value"],
                         device["alias"],
+                        expected_model=device["model"],
+                        prepared=plan,
+                        authorization_guard=authorized,
                     )
-                    results.append(
-                        {
-                            "property": item["display_name"],
-                            "status": (
-                                "success"
-                                if confirmed is True
-                                else "unconfirmed"
-                            ),
-                        }
-                    )
+                    result = {"property": item["display_name"],
+                              "status": "success" if outcome else "unconfirmed",
+                              "cloud_status": str(outcome)}
+                    results.append(result)
+                    if verify_state:
+                        pending_readbacks.append((result, (item["property"], item["value"], plan)))
+                    if outcome is ControlOutcome.UNKNOWN:
+                        stop_reason = "上一条控制结果未知，请先核对设备状态。"
                 except Exception as exc:
-                    results.append(
-                        {
-                            "property": item["display_name"],
-                            "status": "failed",
-                            "reason": self._format_client_error(exc),
-                        }
+                    reason = self._format_client_error(exc)
+                    code = str(exc) if isinstance(exc, MiHomeControlError) else ""
+                    blocked = code in {
+                        "control_permission_changed", "control_target_changed", "device_model_changed",
+                    }
+                    failure = {"property": item["display_name"], "status": "failed", "reason": reason}
+                    if blocked:
+                        failure["status"] = "not_sent"
+                    elif code == "operation_outcome_unknown":
+                        failure.update(status="unconfirmed", cloud_status=ControlOutcome.UNKNOWN)
+                    results.append(failure)
+                    if blocked or code == "operation_outcome_unknown" or isinstance(
+                        exc, (MiHomeAuthError, MiHomeCredentialStorageError),
+                    ):
+                        stop_reason = reason
+                if stop_reason:
+                    results.extend({"property": pending["display_name"], "status": "not_sent",
+                                    "reason": stop_reason} for pending in translated[index + 1:])
+                    break
+            if pending_readbacks and authorized():
+                try:
+                    readbacks = await self.plugin.client.verify_property_states(
+                        device["did"], [target for _, target in pending_readbacks],
+                        expected_model=device["model"], authorization_guard=authorized,
                     )
+                    if len(readbacks) != len(pending_readbacks):
+                        raise ValueError("incomplete property readback")
+                except Exception:
+                    readbacks = ["unavailable"] * len(pending_readbacks)
+                for (result, _), readback in zip(pending_readbacks, readbacks):
+                    result["readback"] = readback
             self._last_execution_at[device["did"]] = time.monotonic()
 
         success_count = sum(
@@ -637,15 +705,14 @@ class MiHomeControlTools:
                 "summary": {
                     "success": success_count,
                     "unconfirmed": unconfirmed_count,
-                    "failed": len(results)
-                    - success_count
-                    - unconfirmed_count,
+                    "failed": sum(item["status"] == "failed" for item in results),
+                    "not_sent": sum(item["status"] == "not_sent" for item in results),
                     "atomic": False,
                 },
                 "results": results,
                 "notice": (
-                    "操作按顺序执行，已完成项保留结果；unconfirmed 只表示"
-                    "网关已接收，不能据此声称设备已经完成操作。"
+                    "success 仅表示云端确认；unconfirmed 不代表设备完成。"
+                    "readback=matched 表示单次状态读取与目标一致，非物理效果保证。"
                 ),
             },
             ensure_ascii=False,
@@ -774,26 +841,34 @@ class MiHomeControlTools:
                 return rate_limit_error
 
             try:
+                if not self._authorization_unchanged(event, device):
+                    return "控制权限或设备映射已变更，未执行动作。"
                 if schema:
                     confirmed = await self.plugin.client.run_action_with_in(
                         device["did"],
                         cloud_action,
                         in_params,
                         device["alias"],
+                        expected_model=device["model"],
+                        authorization_guard=lambda: self._authorization_unchanged(event, device),
                     )
                 else:
                     confirmed = await self.plugin.client.run_action(
                         device["did"],
                         cloud_action,
                         device["alias"],
+                        expected_model=device["model"],
+                        authorization_guard=lambda: self._authorization_unchanged(event, device),
                     )
                 action_name = reverse_actions.get(cloud_action, cloud_action)
-                if confirmed is False:
+                if confirmed is ControlOutcome.ACCEPTED:
                     return (
                         f"米家网关已接收设备“{device['alias']}”的动作"
                         f"“{action_name}”，但云端无法确认设备是否执行。"
                     )
-                return f"已成功对设备“{device['alias']}”执行动作：{action_name}。"
+                if not confirmed:
+                    return f"设备“{device['alias']}”的动作“{action_name}”结果未知，请先核对设备状态。"
+                return f"云端确认了设备“{device['alias']}”的动作请求：{action_name}。"
             except Exception as exc:
                 return (
                     f"设备“{device['alias']}”动作执行失败："

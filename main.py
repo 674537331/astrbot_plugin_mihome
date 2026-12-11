@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-import json
 import shlex
 import re
 from datetime import datetime
@@ -10,17 +9,21 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api import logger, AstrBotConfig
 
 from .data_manager import MiHomeDataManager
-from .control_tools import MiHomeControlTools, is_denied_device_action
+from .device_catalog import DeviceBinding, DeviceCatalog
+from .speaker_policy import broadcast_failure, speaker_allowed, validate_broadcast
+from .control_tools import MiHomeControlTools, is_denied_device_action, scene_tool_settings
 from .web_api import MiHomeWebAPI, WebAPIError
 from .mihome_client import (
+    ControlOutcome,
+    MiHomeSpecError,
     MiHomeClient,
     MiHomeAuthError,
+    MiHomeCredentialStorageError,
     MiHomeControlError,
     MiHomeClientError,
     MiHomeSceneError,
 )
 from .device_profiles import (
-    normalize_category,
     CAMERA_HLS_MODEL,
     CATEGORY_NONE,
     CATEGORY_AC,
@@ -51,7 +54,6 @@ from .device_profiles import (
     get_device_help_examples,
     get_device_action_examples,
     get_device_help_hints,
-    resolve_effective_category,
     has_model_profile,
     get_model_hidden_props,
 )
@@ -88,6 +90,7 @@ MIHOME_HELP_SECTIONS = (
             ("/米家控制 [设备别名] [开/关]", "控制设备电源"),
             ("/米家控制 [设备别名] [属性] [值]", "设置设备属性"),
             ("/米家控制 [设备别名] [动作名]", "执行设备动作"),
+            ("/米家播报 [设备别名] [文本]", "仅管理员使用已授权音箱朗读文本"),
         ),
     ),
 )
@@ -121,11 +124,12 @@ CAMERA_HLS_COMMANDS = {
 CAMERA_HLS_MANAGEMENT_HINT = "请在米家管理 → 设备管理 → 状态中获取 HLS 地址或停止取流。"
 
 
-@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.2.1")
+@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.3.0")
 class MiHomeControlPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
         self.config = config if config is not None else {}
+        self.config["scene_tool"] = scene_tool_settings(self.config)
         self.data_manager = MiHomeDataManager(PLUGIN_NAME)
         self.client = MiHomeClient(self.data_manager)
         self.control_tools = MiHomeControlTools(self)
@@ -142,35 +146,8 @@ class MiHomeControlPlugin(Star):
             "off": False,
         }
 
-    def _parse_json_map(self, key: str) -> Dict[str, str]:
-        raw = self.config.get(key, "{}")
-        try:
-            parsed = json.loads(raw) if isinstance(raw, str) else raw
-            if not isinstance(parsed, dict):
-                return {}
-            return {
-                str(k).strip(): str(v).strip()
-                for k, v in parsed.items()
-                if str(k).strip() and v is not None
-            }
-        except Exception as e:
-            logger.warning(
-                f"[MiHome] {key} 解析失败: {type(e).__name__}"
-            )
-            return {}
-
-    def _parse_device_map(self) -> Dict[str, str]:
-        return {
-            k: v for k, v in self._parse_json_map("device_map").items()
-            if str(v).strip()
-        }
-
-    def _parse_category_map(self) -> Dict[str, str]:
-        raw_map = self._parse_json_map("device_category_map")
-        normalized = {}
-        for alias, category in raw_map.items():
-            normalized[alias] = normalize_category(category)
-        return normalized
+    def _device_catalog(self) -> DeviceCatalog:
+        return DeviceCatalog(self.config, self.data_manager.load_state)
 
     def _match_device_alias(self, parts: List[str], device_map: Dict[str, str]) -> Tuple[Optional[str], List[str]]:
         if not parts:
@@ -258,16 +235,10 @@ class MiHomeControlPlugin(Star):
         return "\n".join(lines)
 
     def _scene_tool_enabled(self) -> bool:
-        scene_tool_cfg = self.config.get("scene_tool", {})
-        if isinstance(scene_tool_cfg, dict) and "enable" in scene_tool_cfg:
-            return bool(scene_tool_cfg.get("enable", False))
-        return bool(self.config.get("enable_scene_tool", False))
+        return scene_tool_settings(self.config)["enable"]
 
     def _scene_tool_admin_only(self) -> bool:
-        scene_tool_cfg = self.config.get("scene_tool", {})
-        if isinstance(scene_tool_cfg, dict) and "admin_only" in scene_tool_cfg:
-            return bool(scene_tool_cfg.get("admin_only", True))
-        return bool(self.config.get("scene_tool_admin_only", True))
+        return scene_tool_settings(self.config)["admin_only"]
 
     def _event_is_admin(self, event: AstrMessageEvent) -> bool:
         # 只信任 AstrBot 根据 admins_id 计算出的事件权限。平台侧的群主/
@@ -291,27 +262,7 @@ class MiHomeControlPlugin(Star):
         return None
 
     def _readonly_tool_enabled(self) -> bool:
-        return bool(self.config.get("enable_readonly_tool", False))
-
-    def _get_cloud_name_by_did(
-        self,
-        did: str,
-        state: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        if state is None:
-            state = self.data_manager.load_state()
-        did_to_name = state.get("did_to_name", {})
-        return str(did_to_name.get(did, "")).strip()
-
-    def _get_model_by_did(
-        self,
-        did: str,
-        state: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        if state is None:
-            state = self.data_manager.load_state()
-        did_to_model = state.get("did_to_model", {})
-        return str(did_to_model.get(did, "")).strip()
+        return self.config.get("enable_readonly_tool") is True
 
     def _get_cached_scenes(
         self,
@@ -345,19 +296,11 @@ class MiHomeControlPlugin(Star):
             line += f"  (家庭: {home_name})"
         return line
 
-    def _format_alias_line(
-        self,
-        idx: int,
-        alias: str,
-        did: str,
-        category_map: Dict[str, str],
-        state: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did, state)
-        effective_category = resolve_effective_category(model=model, category=configured_category)
-        cloud_name = self._get_cloud_name_by_did(did, state)
-
+    @staticmethod
+    def _format_alias_line(idx: int, binding: DeviceBinding) -> str:
+        alias = binding.alias
+        cloud_name = binding.device.name
+        effective_category = binding.effective_category
         parts = [f"{idx}. {alias}"]
         if cloud_name and cloud_name != alias:
             parts.append(f"(云端名: {cloud_name})")
@@ -370,6 +313,8 @@ class MiHomeControlPlugin(Star):
         reason = str(error)
         if reason == "scene_home_missing":
             return "场景缓存缺少家庭 ID，请先刷新米家场景列表后重试。"
+        if reason == "scene_permission_changed":
+            return "场景执行权限已变更，未下发请求。"
         if reason == "scene_rejected":
             return "米家云端拒绝执行该场景。"
         if reason == "scene_unconfirmed":
@@ -413,17 +358,14 @@ class MiHomeControlPlugin(Star):
         return None, "not_found"
 
     async def _render_readonly_status_by_alias(
-        self, alias: str, *, for_webui: bool = False,
+        self, alias: str, *, for_webui: bool = False, allow_dynamic: bool = False,
     ) -> str:
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-        state = self.data_manager.load_state()
-
         alias = str(alias or "").strip()
         if not alias:
             return "device_alias 不能为空。"
 
-        if alias not in device_map:
+        catalog = self._device_catalog()
+        if alias not in catalog.device_map:
             if for_webui:
                 raise WebAPIError("无法找到已配置的设备别名。", 404)
             return (
@@ -431,37 +373,34 @@ class MiHomeControlPlugin(Star):
                 f"请先调用 list_configured_mihome_aliases 查看当前可读取的设备别名，并使用其中一个精确别名。"
             )
 
-        did = device_map[alias]
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did, state)
-        effective_category = resolve_effective_category(model=model, category=configured_category)
-        cloud_name = self._get_cloud_name_by_did(did, state)
+        binding = catalog.binding(alias)
+        did, model, cloud_name = binding.device.did, binding.device.model, binding.device.name
+        effective_category = binding.effective_category
 
-        if effective_category == CATEGORY_NONE:
-            if for_webui:
-                raise WebAPIError("请先为该设备配置有效类别。", 422)
+        dynamic = effective_category == CATEGORY_NONE and (for_webui or allow_dynamic)
+        if effective_category == CATEGORY_NONE and not dynamic:
             return (
-                f"设备别名“{alias}”尚未配置有效设备类别，当前不开放给只读 LLM Tool。\n"
-                f"请先在 device_category_map 中为该别名配置明确类别后再读取。"
+                f"设备别名“{alias}”尚未配置有效设备类别，当前不开放给普通只读 LLM Tool。\n"
+                "管理员可读取安全动态状态，或在米家管理中指定类别。"
             )
 
-        if not for_webui and effective_category not in READONLY_ALLOWED_CATEGORIES:
-            return (
-                f"设备别名“{alias}”所属类别为“{effective_category}”，当前不在只读 Tool 开放范围内。"
-            )
+        if not for_webui and not dynamic and effective_category not in READONLY_ALLOWED_CATEGORIES:
+            return f"设备别名“{alias}”所属类别为“{effective_category}”，当前不在只读 Tool 开放范围内。"
 
         readable_keys = get_device_detail_readable_keys(model=model, category=effective_category)
         display_map = get_device_display_map(model=model, category=effective_category)
         value_display_map = get_device_value_display_map(model=model, category=effective_category)
 
-        if not readable_keys:
-            if for_webui:
-                raise WebAPIError("当前设备没有可读取的状态模板。", 422)
-            return (
-                f"设备别名“{alias}”当前没有预定义的可读状态模板，暂不支持通过只读 Tool 查询。"
-            )
+        if not readable_keys and (for_webui or allow_dynamic):
+            dynamic = True
+        if not readable_keys and not dynamic:
+            return f"设备别名“{alias}”当前没有预定义的可读状态模板。"
 
-        if for_webui:
+        if dynamic:
+            props_data = await self.client.get_device_props(
+                did, raise_auth_errors=for_webui, dynamic_safe=True,
+            )
+        elif for_webui:
             props_data = await self.client.get_device_props(
                 did, readable_keys=readable_keys, raise_auth_errors=True,
             )
@@ -482,7 +421,7 @@ class MiHomeControlPlugin(Star):
         lines = [f"设备别名：{alias}"]
         if cloud_name and cloud_name != alias:
             lines.append(f"云端名称：{cloud_name}")
-        lines.append(f"设备类别：{effective_category}")
+        lines.append(f"设备类别：{effective_category}" + ("（安全动态读取）" if dynamic else ""))
         lines.append(f"读取时间：{datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
 
         if readables:
@@ -500,7 +439,7 @@ class MiHomeControlPlugin(Star):
         else:
             lines.append("当前状态：暂无可读取到的实时数据。")
 
-        filtered_missing = [k for k in readable_keys_missing if k in readable_keys]
+        filtered_missing = [k for k in readable_keys_missing if dynamic or k in readable_keys]
         if filtered_missing:
             translated_missing = [display_map.get(k, k) for k in filtered_missing]
             lines.append("")
@@ -527,12 +466,21 @@ class MiHomeControlPlugin(Star):
     async def mihome_status(self, event: AstrMessageEvent):
         """查看登录、共享设备与最近控制状态"""
         s = await self.client.get_login_status()
+        auth_exists = s.get("auth_exists")
+        credential = {True: "是", False: "否"}.get(auth_exists, "无法确认")
+        login_error = s.get("credential_storage_error") or s.get("last_login_error") or "无"
         last_device = s["last_control_device"] or "无"
-        last_result = "未发生" if not s["last_control_device"] else ("失败" if s["last_control_error"] else "成功")
+        last_result = "未发生"
+        if s["last_control_device"]:
+            last_result = {
+                ControlOutcome.CONFIRMED: "云端确认",
+                ControlOutcome.ACCEPTED: "网关接收，设备执行待确认",
+                "failed": "失败",
+            }.get(s["last_control_status"], "结果未知")
         yield event.plain_result(
             f"📊 状态报告：\n"
-            f"- 凭证存在: {s['auth_exists']}\n"
-            f"- 登录异常: {s['last_login_error'] or '无'}\n"
+            f"- 凭证存在: {credential}\n"
+            f"- 登录异常: {login_error}\n"
             f"- 共享异常: {s['last_shared_error'] or '无'}\n"
             f"- 最近控制: {last_device} ({last_result})\n"
             f"- 场景缓存时间: {s.get('scene_cache_updated_at') or '无'}"
@@ -557,7 +505,6 @@ class MiHomeControlPlugin(Star):
     async def refresh_mihome_devices(self, event: AstrMessageEvent):
         """同步米家设备列表并刷新 DID、model 缓存"""
         yield event.plain_result("⏳ 正在同步设备列表...")
-        device_map = self._parse_device_map()
 
         try:
             devs = await self.web_api.refresh_device_snapshot()
@@ -565,15 +512,14 @@ class MiHomeControlPlugin(Star):
                 yield event.plain_result("✅ 拉取成功，未发现可用设备。")
                 return
 
+            catalog = self._device_catalog()
+            aliases_by_did = catalog.aliases_by_did()
             res = [f"✅ 找到 {len(devs)} 个设备："]
             for i, d in enumerate(devs, 1):
                 did_str = str(d.get("did", "")).strip()
-                cloud_name = str(d.get("name", "未知设备")).strip() or "未知设备"
-
-                model_str = str(d.get("model", "")).strip()
-                if not model_str and did_str:
-                    model_str = self._get_model_by_did(did_str)
-                model_str = model_str or "未知"
+                device = catalog.device(did_str)
+                cloud_name = device.name or "未知设备"
+                model_str = device.model or "未知"
 
                 is_online = d.get("isOnline")
                 if is_online is True:
@@ -583,8 +529,7 @@ class MiHomeControlPlugin(Star):
                 else:
                     status_icon = "⚪"
 
-                aliases = [k for k, v in device_map.items() if str(v).strip() == did_str]
-                alias_str = "/".join(aliases) if aliases else "未配置别名"
+                alias_str = "/".join(aliases_by_did.get(did_str, [])) or "未配置别名"
 
                 res.append(
                     f"{i}. 【{alias_str}】({cloud_name}) [{status_icon}]\n"
@@ -705,10 +650,6 @@ class MiHomeControlPlugin(Star):
     @filter.command("米家详情")
     async def mihome_device_detail(self, event: AstrMessageEvent):
         """查看指定米家设备的能力与实时状态"""
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-        state = self.data_manager.load_state()
-
         msg = event.message_str.strip()
         cmd_prefix = r"^/?米家详情\s*"
         content = re.sub(cmd_prefix, "", msg).strip()
@@ -722,7 +663,8 @@ class MiHomeControlPlugin(Star):
         except Exception:
             parts = content.split()
 
-        alias, _ = self._match_device_alias(parts, device_map)
+        catalog = self._device_catalog()
+        alias, _ = self._match_device_alias(parts, catalog.device_map)
         if not alias:
             yield event.plain_result(
                 "❌ 找不到对应的设备别名。\n"
@@ -731,13 +673,11 @@ class MiHomeControlPlugin(Star):
             )
             return
 
-        did = device_map[alias]
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did, state)
+        binding = catalog.binding(alias)
+        did, model, cloud_name = binding.device.did, binding.device.model, binding.device.name
         model_hit = has_model_profile(model)
         hidden_props = set(get_model_hidden_props(model))
-        category = resolve_effective_category(model=model, category=configured_category)
-        cloud_name = self._get_cloud_name_by_did(did, state)
+        category = binding.effective_category
 
         if category == CATEGORY_NONE:
             yield event.plain_result(f"⏳ 正在探测【{alias}】的能力菜单...")
@@ -898,15 +838,13 @@ class MiHomeControlPlugin(Star):
             yield event.plain_result(self._render_command_help())
             return
 
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-
         try:
             parts = shlex.split(content)
         except Exception:
             parts = content.split()
 
-        alias, _ = self._match_device_alias(parts, device_map)
+        catalog = self._device_catalog()
+        alias, _ = self._match_device_alias(parts, catalog.device_map)
         if not alias:
             yield event.plain_result(
                 "❌ 找不到对应的设备别名。\n"
@@ -914,10 +852,9 @@ class MiHomeControlPlugin(Star):
             )
             return
 
-        did = device_map[alias]
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did)
-        category = resolve_effective_category(model=model, category=configured_category)
+        binding = catalog.binding(alias)
+        model = binding.device.model
+        category = binding.effective_category
 
         if category == CATEGORY_NONE:
             yield event.plain_result(
@@ -995,9 +932,6 @@ class MiHomeControlPlugin(Star):
     @filter.command("米家控制")
     async def control_mihome_device(self, event: AstrMessageEvent):
         """控制指定米家设备的开关、属性或动作"""
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-
         msg = event.message_str.strip()
         cmd_prefix = r"^/?米家控制\s*"
         content = re.sub(cmd_prefix, "", msg).strip()
@@ -1021,7 +955,8 @@ class MiHomeControlPlugin(Star):
             )
             parts = content.split()
 
-        alias, remaining_parts = self._match_device_alias(parts, device_map)
+        catalog = self._device_catalog()
+        alias, remaining_parts = self._match_device_alias(parts, catalog.device_map)
 
         if not alias:
             yield event.plain_result(
@@ -1034,10 +969,9 @@ class MiHomeControlPlugin(Star):
             yield event.plain_result(f"❌ 请指定控制动作。\n💡 提示: 发送 /米家帮助 {alias} 查看该设备的控制范例。")
             return
 
-        did = device_map[alias]
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did)
-        category = resolve_effective_category(model=model, category=configured_category)
+        binding = catalog.binding(alias)
+        did, model = binding.device.did, binding.device.model
+        category = binding.effective_category
         full_command_norm = self._normalize_action_token(" ".join(remaining_parts))
         if model == CAMERA_HLS_MODEL and full_command_norm in CAMERA_HLS_COMMANDS:
             yield event.plain_result(CAMERA_HLS_MANAGEMENT_HINT)
@@ -1065,220 +999,174 @@ class MiHomeControlPlugin(Star):
             for v in action_map.values()
         }
 
-        capability_actions = {}
-        try:
-            cap = await self.client.get_device_capabilities(did)
-            for act in cap.get("actions", []):
-                if is_denied_device_action(act):
-                    continue
-                capability_actions[self._normalize_action_token(act)] = act
-        except Exception as e:
-            logger.debug(
-                f"[MiHome] 动态动作菜单探测失败: {type(e).__name__}"
-            )
-
         compact_command_norm = self._normalize_action_token("".join(remaining_parts))
-
-        matched_action = None
-        if full_command_norm in action_alias_norm:
-            matched_action = action_alias_norm[full_command_norm]
-        elif compact_command_norm in action_alias_norm:
-            matched_action = action_alias_norm[compact_command_norm]
-        elif full_command_norm in action_raw_norm:
-            matched_action = action_raw_norm[full_command_norm]
-        elif compact_command_norm in action_raw_norm:
-            matched_action = action_raw_norm[compact_command_norm]
-        elif full_command_norm in capability_actions:
-            matched_action = capability_actions[full_command_norm]
-        elif compact_command_norm in capability_actions:
-            matched_action = capability_actions[compact_command_norm]
+        matched_action = (
+            action_alias_norm.get(full_command_norm)
+            or action_alias_norm.get(compact_command_norm)
+            or action_raw_norm.get(full_command_norm)
+            or action_raw_norm.get(compact_command_norm)
+        )
+        token = remaining_parts[0]
+        token_lower = token.strip().lower()
+        is_single = len(remaining_parts) == 1
+        is_power = is_single and token_lower in self.action_alias
+        known_property = token_lower in prop_alias_norm or token_lower in {
+            str(key).lower() for key in prop_map.values()
+        }
+        if not matched_action and not is_power and not (known_property and not is_single):
+            capability_actions = {}
+            try:
+                cap = await self.client.get_device_capabilities(did, include_action_aliases=True)
+                for act in cap.get("actions", []):
+                    if is_denied_device_action(act):
+                        continue
+                    capability_actions[self._normalize_action_token(act)] = act
+            except Exception as e:
+                logger.debug(f"[MiHome] 动态动作菜单探测失败: {type(e).__name__}")
+            matched_action = capability_actions.get(full_command_norm) or capability_actions.get(compact_command_norm)
 
         if matched_action:
             if is_denied_device_action(matched_action):
                 yield event.plain_result("❌ 该动作涉及跨设备指令，插件已拒绝执行。")
                 return
-            yield event.plain_result(f"⏳ 正在向【{alias}】执行动作 [{matched_action}]...")
-            try:
-                confirmed = await self.client.run_action(did, matched_action, alias)
-                yield event.plain_result(
-                    "✅ 动作执行成功！"
-                    if confirmed
-                    else "⚠️ 米家网关已接收动作，但无法确认设备是否执行。"
-                )
-            except MiHomeAuthError:
-                yield event.plain_result("❌ 鉴权失效，请重新登录。")
-            except MiHomeControlError as e:
-                err = str(e)
-                if err == "device_not_found":
-                    yield event.plain_result("❌ 云端找不到设备。")
-                elif err == "cloud_no_response":
-                    yield event.plain_result("❌ 米家云端没有返回有效数据，请稍后重试。")
-                elif err == "device_rejected":
-                    yield event.plain_result(
-                        f"❌ 设备拒绝执行该动作。\n💡 提示: 发送 /米家帮助 {alias} 检查动作是否支持。"
-                    )
-                else:
-                    yield event.plain_result("❌ 动作执行失败，请检查设备能力与参数。")
-            except MiHomeClientError as e:
-                logger.warning(
-                    f"[MiHome] 动作执行客户端异常: {type(e).__name__}"
-                )
-                yield event.plain_result("❌ API 或网络异常，请稍后重试。")
-            except Exception:
-                yield event.plain_result("❌ 内部错误。")
+            operation = "动作"
+            progress = f"执行动作 [{matched_action}]"
+            handler = self.client.run_action
+            args = (did, matched_action, alias)
+        elif is_power:
+            operation = "开关"
+            progress = "下发开关指令"
+            handler = self.client.control_power
+            args = (did, self.action_alias[token_lower], alias)
+        elif is_single:
+            problem = "缺少属性值" if known_property else f"不支持的动作或属性不完整: {token}"
+            yield event.plain_result(f"❌ {problem}。\n💡 提示: 发送 /米家帮助 {alias} 查看控制指令。")
             return
-
-        if len(remaining_parts) == 1:
-            token = remaining_parts[0]
-            token_lower = token.lower()
-            token_action_norm = self._normalize_action_token(token)
-
-            prop_values_lower = {str(v).lower() for v in prop_map.values()}
-            is_prop_candidate = (token_lower in prop_alias_norm) or (token_lower in prop_values_lower)
-            is_action_candidate = (
-                token_action_norm in action_alias_norm
-                or token_action_norm in action_raw_norm
-                or token_action_norm in capability_actions
+        else:
+            prop = prop_alias_norm.get(token_lower, token.strip())
+            raw_value = " ".join(remaining_parts[1:]).strip()
+            property_val_map = get_device_property_value_map(
+                model=model, category=category, property_key=prop,
             )
-
-            if token_lower in self.action_alias:
-                yield event.plain_result(f"⏳ 正在向【{alias}】下发开关指令...")
-                try:
-                    confirmed = await self.client.control_power(
-                        did,
-                        self.action_alias[token_lower],
-                        alias,
-                    )
-                    yield event.plain_result(
-                        "✅ 成功！"
-                        if confirmed
-                        else "⚠️ 米家网关已接收指令，但无法确认设备是否执行。"
-                    )
-                except MiHomeAuthError:
-                    yield event.plain_result("❌ 鉴权失效，请重新登录。")
-                except MiHomeControlError as e:
-                    err = str(e)
-                    if err == "device_not_found":
-                        yield event.plain_result("❌ 云端找不到设备或权限受限。")
-                    elif err == "cloud_no_response":
-                        yield event.plain_result("❌ 米家云端没有返回有效数据，请稍后重试。")
-                    elif err == "device_rejected":
-                        yield event.plain_result(
-                            f"❌ 设备在线但拒绝了请求。\n💡 提示: 发送 /米家帮助 {alias} 检查指令是否越界。"
-                        )
-                    else:
-                        yield event.plain_result("❌ 控制失败，请检查设备能力与参数。")
-                except MiHomeClientError as e:
-                    logger.warning(
-                        f"[MiHome] 开关控制客户端异常: {type(e).__name__}"
-                    )
-                    yield event.plain_result("❌ API 或网络异常，请稍后重试。")
-                except Exception:
-                    yield event.plain_result("❌ 内部错误。")
-                return
-
-            elif is_action_candidate:
-                eng_action = (
-                    action_alias_norm.get(token_action_norm)
-                    or action_raw_norm.get(token_action_norm)
-                    or capability_actions.get(token_action_norm)
-                )
-                if is_denied_device_action(eng_action):
-                    yield event.plain_result("❌ 该动作涉及跨设备指令，插件已拒绝执行。")
-                    return
-                yield event.plain_result(f"⏳ 正在向【{alias}】执行动作 [{eng_action}]...")
-                try:
-                    confirmed = await self.client.run_action(did, eng_action, alias)
-                    yield event.plain_result(
-                        "✅ 动作执行成功！"
-                        if confirmed
-                        else "⚠️ 米家网关已接收动作，但无法确认设备是否执行。"
-                    )
-                except MiHomeAuthError:
-                    yield event.plain_result("❌ 鉴权失效，请重新登录。")
-                except MiHomeControlError as e:
-                    err = str(e)
-                    if err == "device_not_found":
-                        yield event.plain_result("❌ 云端找不到设备。")
-                    elif err == "cloud_no_response":
-                        yield event.plain_result("❌ 米家云端没有返回有效数据，请稍后重试。")
-                    elif err == "device_rejected":
-                        yield event.plain_result(
-                            f"❌ 设备拒绝执行该动作。\n💡 提示: 发送 /米家帮助 {alias} 检查动作是否支持。"
-                        )
-                    else:
-                        yield event.plain_result("❌ 动作执行失败，请检查设备能力与参数。")
-                except MiHomeClientError as e:
-                    logger.warning(
-                        f"[MiHome] 动作执行客户端异常: {type(e).__name__}"
-                    )
-                    yield event.plain_result("❌ API 或网络异常，请稍后重试。")
-                except Exception:
-                    yield event.plain_result("❌ 内部错误。")
-                return
-
-            elif is_prop_candidate:
-                yield event.plain_result(f"❌ 缺少属性值。\n💡 提示: 发送 /米家帮助 {alias} 查看该设备的控制范例。")
-                return
-
-            else:
-                yield event.plain_result(
-                    f"❌ 不支持的动作或属性不完整: {token}\n"
-                    f"💡 提示: 发送 /米家帮助 {alias} 查看支持的控制指令。"
-                )
-                return
-
-        raw_prop = remaining_parts[0]
-        raw_val_str = " ".join(remaining_parts[1:])
-
-        prop = prop_alias_norm.get(raw_prop.strip().lower(), raw_prop.strip())
-
-        raw_val_norm = raw_val_str.strip()
-        property_val_map = get_device_property_value_map(
-            model=model,
-            category=category,
-            property_key=prop,
-        )
-        val_alias_norm = {str(k).strip().lower(): v for k, v in val_map.items()}
-        val_alias_norm.update(
-            {
-                str(k).strip().lower(): v
-                for k, v in property_val_map.items()
+            value_aliases = {
+                str(key).strip().lower(): value
+                for aliases in (val_map, property_val_map)
+                for key, value in aliases.items()
             }
-        )
-        val_mapped = val_alias_norm.get(raw_val_norm.lower(), raw_val_norm)
+            value = self._parse_value(value_aliases.get(raw_value.lower(), raw_value))
+            operation = "属性"
+            progress = f"下发属性 [{prop}]={value}"
+            handler = self.client.set_property
+            args = (did, prop, value, alias)
 
-        val = self._parse_value(val_mapped)
-
-        yield event.plain_result(f"⏳ 正在向【{alias}】尝试下发属性 [{prop}]={val}...")
+        yield event.plain_result(f"⏳ 正在向【{alias}】{progress}...")
         try:
-            confirmed = await self.client.set_property(did, prop, val, alias)
-            yield event.plain_result(
-                "✅ 属性下发成功！"
-                if confirmed
-                else "⚠️ 米家网关已接收属性指令，但无法确认设备是否执行。"
-            )
+            outcome = await handler(*args)
+            yield event.plain_result(self._format_control_outcome(outcome, operation))
         except MiHomeAuthError:
             yield event.plain_result("❌ 鉴权失效，请重新登录。")
         except MiHomeControlError as e:
             err = str(e)
             if err == "device_not_found":
-                yield event.plain_result("❌ 云端找不到设备。")
-            elif err == "cloud_no_response":
-                yield event.plain_result("❌ 米家云端没有返回有效数据，请稍后重试。")
-            elif err == "device_rejected":
+                yield event.plain_result("❌ 云端找不到设备或权限受限。")
+            elif err in {"cloud_no_response", "operation_outcome_unknown"}:
+                yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
+            elif err == "power_property_unavailable":
                 yield event.plain_result(
-                    f"❌ 设备拒绝请求 (可能值越界或为只读属性)。\n💡 提示: 发送 /米家帮助 {alias} 检查正确用法。"
+                    "❌ 无法确认唯一的主电源，未下发开关指令。"
+                    "请在米家管理的设备状态页查看能力，再指定要控制的属性键。"
+                )
+            elif err == "device_rejected" or err.startswith("cloud_rejected:"):
+                yield event.plain_result(
+                    f"❌ 云端或设备拒绝了{operation}请求。\n💡 提示: 发送 /米家帮助 {alias} 检查正确用法。"
                 )
             else:
-                yield event.plain_result("❌ 设置失败，请检查设备能力与属性值。")
+                yield event.plain_result(f"❌ {operation}执行失败，请检查设备能力与参数。")
+        except (MiHomeSpecError, MiHomeCredentialStorageError) as e:
+            yield event.plain_result(f"❌ 未下发{operation}请求。{e}")
         except MiHomeClientError as e:
             logger.warning(
-                f"[MiHome] 属性控制客户端异常: {type(e).__name__}"
+                f"[MiHome] {operation}控制客户端异常: {type(e).__name__}"
             )
             yield event.plain_result("❌ API 或网络异常，请稍后重试。")
         except Exception:
             yield event.plain_result("❌ 内部错误。")
+
+    @staticmethod
+    def _format_control_outcome(outcome: ControlOutcome, operation: str) -> str:
+        if outcome:
+            return f"✅ 云端确认{operation}指令下发成功。"
+        if outcome is ControlOutcome.ACCEPTED:
+            return f"⚠️ 网关已接收{operation}请求，设备执行待确认。"
+        return f"⚠️ {operation}结果未知，请先核对设备状态。"
+
+    async def _broadcast_by_alias(self, alias: str, message: str) -> str:
+        if not isinstance(alias, str) or not alias or alias != alias.strip() or len(alias) > 128:
+            return "请提供已保存的精确设备别名。"
+        catalog = self._device_catalog()
+        did = catalog.device_map.get(alias)
+        account = self.client.account_fingerprint()
+
+        def authorized(current: DeviceCatalog | None = None) -> bool:
+            if current is None:
+                current = self._device_catalog()
+            return bool(did) and (
+                current.device_map.get(alias) == did
+                and account == self.client.account_fingerprint()
+                and speaker_allowed(self.config, did, current.device(did).model, account)
+            )
+
+        if not authorized(catalog):
+            return "该音箱尚未获得独立播报授权，请在米家管理的设备状态页授权。"
+        try:
+            message = validate_broadcast(message)
+            confirmed = await self.client.broadcast_text(
+                did, message, alias, authorization_guard=authorized,
+            )
+            return self._format_control_outcome(confirmed, "播报")
+        except ValueError:
+            return "播报内容须为 1–500 字的单行纯文本。"
+        except MiHomeAuthError:
+            return "米家登录失效，请重新授权。"
+        except MiHomeControlError as exc:
+            return broadcast_failure(str(exc))[1]
+        except MiHomeSpecError as exc:
+            return f"播报未下发。{exc}"
+        except MiHomeClientError:
+            return "播报请求失败或结果未知，请检查设备，不要自动重复发送。"
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("米家播报")
+    async def mihome_broadcast(self, event: AstrMessageEvent):
+        """管理员让已单独授权的小爱音箱朗读纯文本。"""
+        if not self._event_is_admin(event):
+            yield event.plain_result("仅 AstrBot 管理员可播报。")
+            return
+        content = re.sub(r"^/?米家播报(?:\s+|$)", "", event.message_str.strip())
+        matches = [
+            (len(prefix), alias)
+            for alias in self._device_catalog().device_map
+            for prefix in (alias, f'"{alias}"', f"'{alias}'")
+            if content.startswith(prefix) and content[len(prefix):len(prefix) + 1].isspace()
+        ]
+        longest = max((length for length, _ in matches), default=0)
+        aliases = {alias for length, alias in matches if length == longest}
+        message = content[longest:].strip()
+        if len(aliases) != 1 or not message:
+            yield event.plain_result("格式：/米家播报 [设备别名] [文本]")
+            return
+        yield event.plain_result(await self._broadcast_by_alias(aliases.pop(), message))
+
+    @filter.llm_tool(name="broadcast_mihome_text")
+    async def broadcast_mihome_text_tool(self, event: AstrMessageEvent, device_alias: str, text: str) -> str:
+        """仅管理员可令独立授权的小爱音箱朗读纯文本，不执行语音控制指令。
+        Args:
+            device_alias(string): 已保存并授权的精确设备别名
+            text(string): 需朗读的单行纯文本，最多500字
+        """
+        if not self._event_is_admin(event):
+            return "仅 AstrBot 管理员可使用独立播报 Tool。"
+        return await self._broadcast_by_alias(device_alias, text)
 
     @filter.llm_tool(name="list_configured_mihome_aliases")
     async def list_configured_mihome_aliases_tool(self, event: AstrMessageEvent) -> str:
@@ -1293,25 +1181,13 @@ class MiHomeControlPlugin(Star):
         if not self._readonly_tool_enabled():
             return "米家设备只读 Tool 当前未启用。"
 
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-        state = self.data_manager.load_state()
-
-        if not device_map:
+        catalog = self._device_catalog()
+        if not catalog.device_map:
             return "当前没有已配置的米家设备别名，请先在插件配置的 device_map 中添加别名。"
 
-        lines = [f"当前已配置 {len(device_map)} 个米家设备别名："]
-        for idx, alias in enumerate(sorted(device_map.keys()), 1):
-            did = device_map[alias]
-            lines.append(
-                self._format_alias_line(
-                    idx,
-                    alias,
-                    did,
-                    category_map,
-                    state,
-                )
-            )
+        lines = [f"当前已配置 {len(catalog.device_map)} 个米家设备别名："]
+        for idx, alias in enumerate(sorted(catalog.device_map), 1):
+            lines.append(self._format_alias_line(idx, catalog.binding(alias)))
 
         lines.append("")
         lines.append("说明：只读查询工具只能从以上别名中检索设备。")
@@ -1334,7 +1210,9 @@ class MiHomeControlPlugin(Star):
             return "米家设备只读 Tool 当前未启用。"
 
         try:
-            return await self._render_readonly_status_by_alias(device_alias)
+            return await self._render_readonly_status_by_alias(
+                device_alias, allow_dynamic=self._event_is_admin(event),
+            )
         except MiHomeAuthError:
             return "米家登录已失效，请先重新登录。"
         except MiHomeClientError as e:
@@ -1447,8 +1325,9 @@ class MiHomeControlPlugin(Star):
                 scene_id=final_scene_id,
                 home_id=final_home_id,
                 scene_name=final_scene_name,
+                authorization_guard=lambda: self._check_scene_tool_access(event) is None,
             )
-            return f"已成功执行米家场景：{final_scene_name}"
+            return f"云端确认米家场景请求：{final_scene_name}"
         except MiHomeAuthError:
             return "米家登录已失效，请先重新登录。"
         except MiHomeSceneError as e:
@@ -1465,7 +1344,7 @@ class MiHomeControlPlugin(Star):
             return "场景执行时发生内部错误。"
 
     @filter.llm_tool(name="list_mihome_devices")
-    async def list_mihome_devices_tool(self, event: AstrMessageEvent) -> str:
+    async def list_mihome_devices_tool(self, event: AstrMessageEvent, offset: int = 0, limit: int = 50, query: str = "") -> str:
         """
         列出管理员已加入米家设备控制白名单的设备及静态能力概览。
 
@@ -1473,8 +1352,12 @@ class MiHomeControlPlugin(Star):
         1. 本工具只列出 control_tool.allowed_devices 中的别名，不返回 DID。
         2. 本工具只返回静态画像概览；云端观测请使用 inspect_mihome_device。
         3. direct_control_supported=false 的设备只能检查，不能直接控制。
+        Args:
+            offset(number): 分页起点，默认 0
+            limit(number): 每页数量，1–50，默认 50
+            query(string): 可选别名关键词
         """
-        return await self.control_tools.list_devices(event)
+        return await self.control_tools.list_devices(event, offset=offset, limit=limit, query=query)
 
     @filter.llm_tool(name="inspect_mihome_device")
     async def inspect_mihome_device_tool(
@@ -1497,6 +1380,7 @@ class MiHomeControlPlugin(Star):
         event: AstrMessageEvent,
         device_alias: str,
         operations: List[Dict[str, Any]],
+        verify_state: bool = False,
     ) -> str:
         """
         顺序设置白名单内米家设备的一个或多个静态可写属性。
@@ -1509,11 +1393,13 @@ class MiHomeControlPlugin(Star):
         Args:
             device_alias(string): 管理员已加入控制白名单的精确设备别名
             operations(array[object]): 操作数组，每项格式为 {"prop": "属性", "value": "值"}
+            verify_state(boolean): 是否在批次结束时集中回读最终状态，默认 false
         """
         return await self.control_tools.control_device(
             event,
             device_alias,
             operations,
+            verify_state=verify_state,
         )
 
     @filter.llm_tool(name="call_mihome_action")

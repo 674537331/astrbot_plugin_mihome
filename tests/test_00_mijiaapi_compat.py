@@ -10,7 +10,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 
-class MijiaAPI413CompatibilityTests(unittest.TestCase):
+class MijiaAPI500CompatibilityTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         # unittest discovery 会先导入其他使用桩模块的测试文件；这里重新加载
@@ -20,13 +20,14 @@ class MijiaAPI413CompatibilityTests(unittest.TestCase):
                 sys.modules.pop(name, None)
         importlib.invalidate_caches()
         try:
-            from mijiaAPI import mijiaAPI, mijiaDevice
+            from mijiaAPI import mijiaAPI, mijiaDevice, get_device_info
             from mijiaAPI.devices import DevProp
             from mijiaAPI.version import version
         except ImportError as exc:
             raise unittest.SkipTest(
                 f"当前测试环境未安装 mijiaAPI：{exc}"
             ) from exc
+        cls.get_device_info = staticmethod(get_device_info)
         cls.api_class = mijiaAPI
         cls.device_class = mijiaDevice
         cls.dev_prop_class = DevProp
@@ -55,6 +56,11 @@ class MijiaAPI413CompatibilityTests(unittest.TestCase):
             inspect.signature(self.device_class.run_action).parameters,
         )
 
+    def test_v5_requires_spec_type_and_supports_statistics(self):
+        self.assertIn("spec_type", inspect.signature(self.get_device_info).parameters)
+        self.assertIn("cache_path", inspect.signature(self.get_device_info).parameters)
+        self.assertTrue(callable(getattr(self.api_class, "get_statistics", None)))
+
     def test_pinned_qr_login_hooks_are_available(self):
         for method_name in (
             "_get_qr_login_data",
@@ -64,6 +70,16 @@ class MijiaAPI413CompatibilityTests(unittest.TestCase):
                 callable(getattr(self.api_class, method_name, None)),
                 f"mijiaAPI 缺少登录接口 {method_name}",
             )
+
+    def test_pinned_refresh_hooks_match_the_plugin_adapter(self):
+        for name, parameters in {
+            "_init_session": ("self",),
+            "_get_location": ("self",),
+            "_save_auth_data": ("self",),
+            "_handle_ret": ("self", "fetch_ret", "verify_code"),
+        }.items():
+            with self.subTest(hook=name):
+                self.assertEqual(tuple(inspect.signature(getattr(self.api_class, name)).parameters), parameters)
 
     def test_business_requests_do_not_start_qr_login(self):
         client_source = (ROOT / "mihome_client.py").read_text(encoding="utf-8")

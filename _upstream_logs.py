@@ -15,7 +15,7 @@ class _SilentUpstreamLogger:
 
 
 def silence_mijiaapi_logs() -> None:
-    """在导入固定版本 4.1.3 后、创建任何 API 实例前替换其模块日志入口。
+    """在导入固定版本 5.0.0 后、创建任何 API 实例前替换其模块日志入口。
 
     apis 与 devices 通过 from-import 各自持有日志对象，因此必须分别替换；
     同时替换上游导出的对象，供后续导入复用。无需导入或配置标准库日志，
