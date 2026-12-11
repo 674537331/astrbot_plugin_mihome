@@ -10,7 +10,7 @@ import sys
 import time
 import types
 from pathlib import Path
-from unittest.mock import AsyncMock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 
@@ -104,6 +104,9 @@ async def exercise_runtime(scratch):
     assert client.account_fingerprint() == account
 
     plugin = object.__new__(main.MiHomeControlPlugin)
+    plugin.data_manager = types.SimpleNamespace(load_state=Mock(return_value={
+        "did_to_model": {"air": "viomi.aircondition.y71", "vacuum": "xiaomi.vacuum.ov21cn"},
+    }))
     plugin.config = {"device_map": {"客厅": "one", "客厅 音箱": "two"}}
     plugin._event_is_admin = lambda event: True
     plugin._broadcast_by_alias = AsyncMock(return_value="播报结果")
@@ -115,7 +118,6 @@ async def exercise_runtime(scratch):
 
     plugin.config = {"device_map": {"客厅空调": "air", "扫地机": "vacuum"}}
     plugin.action_alias = {"开": True, "关": False}
-    plugin._get_model_by_did = lambda did: "viomi.aircondition.y71" if did == "air" else "xiaomi.vacuum.ov21cn"
     confirmed = client_module.ControlOutcome.CONFIRMED
     plugin.client = types.SimpleNamespace(
         control_power=AsyncMock(return_value=confirmed),
@@ -146,6 +148,8 @@ async def exercise_runtime(scratch):
     assert plugin.client.run_action.await_count == 2
     report = [reply async for reply in plugin.mihome_status(event)][-1]
     assert "无法确认" in report and "请检查目录权限" in report and "历史登录异常" not in report
+
+    await exercise_device_catalog(main, plugin)
 
     devices = []
     for did, model, fixture in (
@@ -235,6 +239,58 @@ async def exercise_runtime(scratch):
     assert requests[-1][0] == "/v2/user/statistics"
     assert requests[-1][1]["key"] == "7.1"
     await client.terminate()
+
+
+async def exercise_device_catalog(main, plugin):
+    urn = json.loads((FIXTURES / "cuco-plug-v3.json").read_bytes())["type"]
+    panel_urn = "urn:miot-spec-v2:device:switch:0000A003:example-panel:1"
+    legacy_map = '{"插座":101,"备用别名":101,"走廊面板":"panel","走廊按键":"panel","移除":"old"," 移除 ":""}'
+    plugin.config = {
+        "device_map": legacy_map,
+        "device_category_map": {"备用别名": "开关类别", "走廊面板": "开关类别"},
+        "enable_readonly_tool": True,
+        "control_tool": {"enable": True, "allowed_devices": ["插座", "走廊按键"]},
+    }
+    load_state = plugin.data_manager.load_state
+    load_state.return_value = {
+        "did_to_name": {"101": "云端插座", "panel": "云端面板"},
+        "did_to_model": {"101": "cuco.plug.v3", "panel": "example.panel"},
+        "did_to_spec_type": {"101": urn, "panel": panel_urn},
+    }
+
+    api = main.MiHomeWebAPI(plugin)
+    load_state.reset_mock()
+    web = json.loads((await api.get_devices()).body)
+    load_state.assert_called_once()
+    rows = {row["did"]: row for row in web["devices"]}
+    assert set(rows) == {"101", "panel"}
+    assert rows["101"]["name"] == "云端插座" and rows["101"]["has_spec_urn"]
+    assert rows["101"]["aliases"] == ["备用别名", "插座"]
+    assert rows["101"]["mappings"][0] == {
+        "alias": "备用别名", "category": "开关类别", "effective_category": "插座类别",
+    }
+    assert rows["panel"]["suggested_category"] == "开关类别"
+    assert rows["panel"]["mappings"][0]["effective_category"] == "无类别"
+
+    event = types.SimpleNamespace(message_str="/米家帮助 备用别名", plain_result=str)
+    help_text = "\n".join([reply async for reply in plugin.mihome_control_help(event)])
+    assert "/米家控制 备用别名 开" in help_text and "上电状态" in help_text
+    readonly = await plugin.list_configured_mihome_aliases_tool(event)
+    assert "备用别名 (云端名: 云端插座) [类别: 插座类别]" in readonly
+    assert "不开放给普通只读" in await plugin._render_readonly_status_by_alias("走廊按键")
+
+    control = main.MiHomeControlTools(plugin)
+    load_state.reset_mock()
+    listed = json.loads(await control.list_devices(event))["devices"]
+    load_state.assert_called_once()
+    assert [row["alias"] for row in listed] == ["插座", "走廊按键"]
+    assert listed[0]["category"] == "插座类别" and listed[0]["spec_identity"] == "synced"
+    assert listed[1]["category"] == "无类别" and not listed[1]["direct_control_supported"]
+    plugin.client.set_property.reset_mock()
+    rejected = await control.control_device(event, "备用别名", [{"prop": "on", "value": False}])
+    assert "白名单" in rejected
+    plugin.client.set_property.assert_not_awaited()
+    assert plugin.config["device_map"] == legacy_map
 
 
 if __name__ == "__main__":

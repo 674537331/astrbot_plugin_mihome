@@ -113,13 +113,16 @@ class _Plugin:
         admin_only: bool = True,
     ):
         self.config = {
+            "device_map": {"客厅空调": "sensitive-did-123"},
+            "device_category_map": {"客厅空调": category},
             "control_tool": {
                 "enable": enabled,
                 "admin_only": admin_only,
                 "allowed_devices": ["客厅空调"] if allowed is None else allowed,
             }
         }
-        self.data_manager = types.SimpleNamespace(load_state=lambda: {})
+        self.state = {"did_to_model": {"sensitive-did-123": model}}
+        self.data_manager = types.SimpleNamespace(load_state=lambda: self.state)
         self.client = types.SimpleNamespace(
             set_property=AsyncMock(return_value=True),
             preflight_properties=AsyncMock(side_effect=lambda _did, operations, **_: [None] * len(operations)),
@@ -137,19 +140,9 @@ class _Plugin:
             ),
         )
         self._model = model
-        self._category = category
 
     def _event_is_admin(self, event):
         return bool(event.admin)
-
-    def _parse_device_map(self):
-        return {"客厅空调": "sensitive-did-123"}
-
-    def _parse_category_map(self):
-        return {"客厅空调": self._category}
-
-    def _get_model_by_did(self, _did, _state=None):
-        return self._model
 
     @staticmethod
     def _parse_value(value):
@@ -2506,6 +2499,24 @@ class V830SafetyRegressionTests(unittest.TestCase):
 
 
 class V830BatchRegressionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_rebinding_an_alias_during_preflight_blocks_batch_dispatch(self):
+        plugin = _Plugin()
+        plugin.config["device_map"]["客厅冷气"] = "sensitive-did-123"
+
+        async def preflight(_did, operations, **_kwargs):
+            plugin.config["device_map"]["客厅空调"] = "different-did"
+            return [None] * len(operations)
+
+        plugin.client.preflight_properties.side_effect = preflight
+        result = json.loads(await control_module.MiHomeControlTools(plugin).control_device(
+            _Event(), "客厅空调", [{"prop": "on", "value": True}, {"prop": "温度", "value": 26}],
+        ))
+        self.assertEqual(result["summary"]["not_sent"], 2)
+        self.assertEqual(result["summary"]["failed"], 0)
+        self.assertIn("别名绑定已变更", result["results"][0]["reason"])
+        plugin.client.set_property.assert_not_awaited()
+        plugin.client.verify_property_states.assert_not_awaited()
+
     async def test_batch_preflight_failure_sends_no_writes(self):
         plugin = _Plugin()
         plugin.client.preflight_properties.side_effect = ValueError("range")

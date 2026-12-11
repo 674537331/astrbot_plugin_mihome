@@ -25,6 +25,7 @@ from typing import Any, Awaitable, Callable
 from astrbot.api import logger
 from astrbot.api.web import json_response, request
 
+from .device_catalog import DeviceCatalog, read_device_mappings
 from .device_profiles import (
     CAMERA_HLS_MODEL,
     CATEGORY_AC,
@@ -53,7 +54,6 @@ from .mihome_client import (
     MiHomeAuthError, MiHomeClientError, MiHomeControlError,
     MiHomeCredentialStorageError, MiHomeSpecError,
 )
-from ._miot_spec_v2 import SpecError, device_type, validate_urn
 from .speaker_policy import (
     SPEAKER_MODEL, MAX_BROADCAST_DEVICES, broadcast_failure, speaker_settings,
     speaker_allowed, validate_broadcast,
@@ -86,14 +86,11 @@ MIOT_CATEGORY_SUGGESTIONS = {
 }
 
 
-def suggest_category(model: str, spec_type: str) -> str:
+def _suggest_category(model: str, miot_type: str) -> str:
     profile_category = resolve_effective_category(model=model)
     if profile_category != CATEGORY_NONE:
         return profile_category
-    try:
-        return MIOT_CATEGORY_SUGGESTIONS.get(device_type(spec_type), CATEGORY_NONE)
-    except SpecError:
-        return CATEGORY_NONE
+    return MIOT_CATEGORY_SUGGESTIONS.get(miot_type, CATEGORY_NONE)
 
 
 PLUGIN_NAME = "astrbot_plugin_mihome"
@@ -388,11 +385,11 @@ class MiHomeWebAPI:
             "status": "idle",
             "message": "尚未开始登录",
         }
-        self._device_snapshot: list[dict[str, Any]] = []
+        self._device_snapshot: dict[str, tuple[bool | None, bool | None]] = {}
         self._device_snapshot_at = ""
 
     def _clear_account_runtime_state(self) -> None:
-        self._device_snapshot = []
+        self._device_snapshot.clear()
         self._device_snapshot_at = ""
         self._login_task = None
         self._login_qr_url = ""
@@ -649,212 +646,76 @@ class MiHomeWebAPI:
                 409,
             )
 
-    def _parse_config_map(self, key: str) -> tuple[dict[str, str], str]:
-        raw = self._config.get(key, "{}")
-        try:
-            parsed = json.loads(raw) if isinstance(raw, str) else raw
-        except (TypeError, ValueError, json.JSONDecodeError):
-            return {}, f"{key} 不是合法 JSON"
-        if not isinstance(parsed, dict):
-            return {}, f"{key} 必须是 JSON 对象"
-
-        normalized: dict[str, str] = {}
-        for raw_key, raw_value in parsed.items():
-            key_text = str(raw_key).strip()
-            if not key_text or raw_value is None:
-                continue
-            value_text = str(raw_value).strip()
-            if key != "device_map" or value_text:
-                normalized[key_text] = value_text
-        return normalized, ""
-
     def _mapping_snapshot(
         self,
     ) -> tuple[dict[str, str], dict[str, str], list[str]]:
-        device_map, device_error = self._parse_config_map("device_map")
-        category_map, category_error = self._parse_config_map("device_category_map")
-        errors = [item for item in (device_error, category_error) if item]
-        return device_map, category_map, errors
+        return read_device_mappings(self._config)
+
+    def _device_catalog(self, state: dict[str, Any] | None = None) -> DeviceCatalog:
+        return DeviceCatalog(self._config, self._data_manager.load_state, state=state)
 
     def _cached_device_rows(
         self,
-        state: dict[str, Any] | None = None,
+        catalog: DeviceCatalog | None = None,
     ) -> list[dict[str, Any]]:
-        if state is None:
-            state = self._data_manager.load_state()
-        did_to_name = state.get("did_to_name", {})
-        did_to_model = state.get("did_to_model", {})
-        did_to_spec_type = state.get("did_to_spec_type", {})
-        if not isinstance(did_to_spec_type, dict):
-            did_to_spec_type = {}
-        if not isinstance(did_to_name, dict):
-            did_to_name = {}
-        if not isinstance(did_to_model, dict):
-            did_to_model = {}
-
-        observed = {
-            str(item["did"]).strip(): item for item in self._device_snapshot if item.get("did")
-        }
-        all_dids = dict.fromkeys(
-            [str(key) for key in did_to_name] + [str(key) for key in did_to_model]
-        )
-        cached = [
-            {
-                **observed.get(did, {}),
-                "did": did,
-                "name": did_to_name.get(did, "未知设备"),
-                "model": did_to_model.get(did, ""),
-                "spec_type": did_to_spec_type.get(did, ""),
-            }
-            for did in all_dids
-        ]
-        return self._build_device_rows(cached, state)
-
-    def _build_device_rows(
-        self,
-        devices: list[dict[str, Any]],
-        state: dict[str, Any] | None = None,
-    ) -> list[dict[str, Any]]:
-        device_map, category_map, _ = self._mapping_snapshot()
-        aliases_by_did: dict[str, list[str]] = {}
-        for alias, did in device_map.items():
-            aliases_by_did.setdefault(did, []).append(alias)
-
-        rows: list[dict[str, Any]] = []
-        seen_dids: set[str] = set()
-        if state is None:
-            state = self._data_manager.load_state()
-        cached_names = state.get("did_to_name", {})
-        cached_models = state.get("did_to_model", {})
-        if not isinstance(cached_names, dict):
-            cached_names = {}
-        if not isinstance(cached_models, dict):
-            cached_models = {}
-        for item in devices:
-            if not isinstance(item, dict):
-                continue
-            did = str(item.get("did") or "").strip()
-            if not did or did in seen_dids:
-                continue
-            seen_dids.add(did)
-            name = str(item.get("name") or "未知设备").strip() or "未知设备"
-            model = str(item.get("model") or "").strip()
-            suggested_category = suggest_category(model, item.get("spec_type", ""))
-            try:
-                validate_urn(item.get("spec_type"))
-                has_spec_urn = True
-            except SpecError:
-                has_spec_urn = False
-            online = item.get("isOnline")
-            if not isinstance(online, bool):
-                online = None
-            shared = item.get(
-                "isShared",
-                item.get("is_shared", item.get("shared")),
-            )
-            if not isinstance(shared, bool):
-                shared = None
-
+        if catalog is None:
+            catalog = self._device_catalog()
+        aliases_by_did = catalog.aliases_by_did()
+        synced_dids = catalog.synced_dids()
+        rows = []
+        for did in synced_dids | aliases_by_did.keys():
+            device = catalog.device(did)
+            synced = did in synced_dids
+            online, shared = self._device_snapshot.get(did, (None, None)) if synced else (None, None)
+            miot_type = device.miot_type if synced else ""
             aliases = sorted(aliases_by_did.get(did, []))
             mappings = []
             for alias in aliases:
-                configured = category_map.get(alias, CATEGORY_NONE)
-                effective = resolve_effective_category(
-                    model=model,
-                    category=configured,
-                )
-                mappings.append(
-                    {
-                        "alias": alias,
-                        "category": configured
-                        if configured in VALID_CATEGORIES
-                        else CATEGORY_NONE,
-                        "effective_category": effective,
-                    }
-                )
-
-            rows.append(
-                {
-                    "did": did,
-                    "name": name,
-                    "model": model,
-                    "online": online,
-                    "shared": shared,
-                    "configured": bool(aliases),
-                    "aliases": aliases,
-                    "mappings": mappings,
-                    "profile_matched": has_model_profile(model),
-                    "suggested_category": suggested_category,
-                    "has_spec_urn": has_spec_urn,
-                    "camera_hls_supported": model == CAMERA_HLS_MODEL,
-                    "speaker_broadcast_supported": model == SPEAKER_MODEL,
-                    "cloud_energy_supported": model == CLOUD_ENERGY_MODEL,
-                }
-            )
-
-        # 仍展示不在当前云端快照中的旧映射，便于管理员修复。
-        for did, aliases in aliases_by_did.items():
-            if did in seen_dids:
-                continue
-            name = str(cached_names.get(did) or "未在当前设备列表中").strip()
-            model = str(cached_models.get(did) or "").strip()
-            mappings = []
-            for alias in sorted(aliases):
-                configured = category_map.get(alias, CATEGORY_NONE)
-                mappings.append(
-                    {
-                        "alias": alias,
-                        "category": configured
-                        if configured in VALID_CATEGORIES
-                        else CATEGORY_NONE,
-                        "effective_category": resolve_effective_category(
-                            model=model,
-                            category=configured,
-                        ),
-                    }
-                )
-            rows.append(
-                {
-                    "did": did,
-                    "name": name,
-                    "model": model,
-                    "online": None,
-                    "shared": None,
-                    "configured": True,
-                    "aliases": sorted(aliases),
-                    "mappings": mappings,
-                    "profile_matched": has_model_profile(model),
-                    "camera_hls_supported": model == CAMERA_HLS_MODEL,
-                    "speaker_broadcast_supported": model == SPEAKER_MODEL,
-                    "cloud_energy_supported": model == CLOUD_ENERGY_MODEL,
-                    "missing_from_cloud": True,
-                    "has_spec_urn": False,
-                }
-            )
-
+                binding = catalog.binding(alias)
+                mappings.append({
+                    "alias": alias,
+                    "category": binding.configured_category,
+                    "effective_category": binding.effective_category,
+                })
+            row = {
+                "did": did,
+                "name": device.name or ("未知设备" if synced else "未在当前设备列表中"),
+                "model": device.model,
+                "online": online,
+                "shared": shared,
+                "configured": bool(aliases),
+                "aliases": aliases,
+                "mappings": mappings,
+                "profile_matched": has_model_profile(device.model),
+                "has_spec_urn": bool(miot_type),
+                "camera_hls_supported": device.model == CAMERA_HLS_MODEL,
+                "speaker_broadcast_supported": device.model == SPEAKER_MODEL,
+                "cloud_energy_supported": device.model == CLOUD_ENERGY_MODEL,
+            }
+            if synced:
+                row["suggested_category"] = _suggest_category(device.model, miot_type)
+            else:
+                row["missing_from_cloud"] = True
+            rows.append(row)
         rows.sort(key=lambda row: (not row["configured"], row["name"], row["did"]))
         return rows
 
     @staticmethod
     def _compact_device_snapshot(
         devices: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        snapshot = []
+    ) -> dict[str, tuple[bool | None, bool | None]]:
+        snapshot = {}
         for item in devices:
             if not isinstance(item, dict):
                 continue
-            snapshot.append(
-                {
-                    "did": item.get("did"),
-                    "name": item.get("name"),
-                    "model": item.get("model"),
-                    "spec_type": item.get("spec_type"),
-                    "isOnline": item.get("isOnline"),
-                    "isShared": item.get(
-                        "isShared",
-                        item.get("is_shared", item.get("shared")),
-                    ),
-                }
+            did = str(item.get("did") or "").strip()
+            if not did:
+                continue
+            online = item.get("isOnline")
+            shared = item.get("isShared", item.get("is_shared", item.get("shared")))
+            snapshot[did] = (
+                online if isinstance(online, bool) else None,
+                shared if isinstance(shared, bool) else None,
             )
         return snapshot
 
@@ -930,15 +791,10 @@ class MiHomeWebAPI:
             login_error,
             credential_present=credential_present,
         )
-        rows = self._cached_device_rows(state)
+        catalog = self._device_catalog(state)
+        synced_dids = catalog.synced_dids()
         scenes = self._sanitized_scenes(state)
-        device_map, _category_map, mapping_errors = self._mapping_snapshot()
         tool_settings = self._tool_settings()
-        unmapped = sum(
-            1
-            for row in rows
-            if not row.get("configured") and not row.get("missing_from_cloud")
-        )
         return json_response(
             {
                 "ok": True,
@@ -963,18 +819,16 @@ class MiHomeWebAPI:
                     ),
                 },
                 "summary": {
-                    "cloud_device_count": sum(
-                        1 for row in rows if not row.get("missing_from_cloud")
-                    ),
-                    "configured_alias_count": len(device_map),
-                    "unmapped_device_count": unmapped,
+                    "cloud_device_count": len(synced_dids),
+                    "configured_alias_count": len(catalog.device_map),
+                    "unmapped_device_count": len(synced_dids.difference(catalog.device_map.values())),
                     "scene_count": len(scenes),
                     "scene_cache_updated_at": str(
                         login.get("scene_cache_updated_at") or ""
                     ),
                 },
                 "tools": tool_settings,
-                "mapping_errors": mapping_errors,
+                "mapping_errors": catalog.mapping_errors,
                 "security": {
                     "dashboard_authenticated_api": True,
                     "device_control_available": False,
@@ -1163,19 +1017,15 @@ class MiHomeWebAPI:
     # ------------------------------------------------------------------
 
     async def get_devices(self):
-        rows = self._cached_device_rows()
-        device_map, category_map, mapping_errors = self._mapping_snapshot()
+        catalog = self._device_catalog()
+        rows = self._cached_device_rows(catalog)
         mappings = [
             {
                 "alias": alias,
                 "did": did,
-                "category": (
-                    category_map.get(alias, CATEGORY_NONE)
-                    if category_map.get(alias, CATEGORY_NONE) in VALID_CATEGORIES
-                    else CATEGORY_NONE
-                ),
+                "category": catalog.configured_category(alias),
             }
-            for alias, did in sorted(device_map.items())
+            for alias, did in sorted(catalog.device_map.items())
         ]
         return json_response(
             {
@@ -1184,7 +1034,7 @@ class MiHomeWebAPI:
                 "mappings": mappings,
                 "categories": list(CATEGORY_OPTIONS),
                 "snapshot_at": self._device_snapshot_at,
-                "mapping_errors": mapping_errors,
+                "mapping_errors": catalog.mapping_errors,
                 "revision": self._config_revision(_MAPPING_REVISION_KEYS),
             }
         )
@@ -1201,7 +1051,7 @@ class MiHomeWebAPI:
         self._ensure_operation_available()
         devices = await self.refresh_device_snapshot()
         state = self._data_manager.load_state()
-        rows = self._cached_device_rows(state)
+        rows = self._cached_device_rows(self._device_catalog(state))
         message = f"已同步 {len(devices)} 台设备。"
         if state.get("last_shared_error"):
             message += " 共享列表同步失败，仍显示上次保存的设备。"
@@ -1389,13 +1239,9 @@ class MiHomeWebAPI:
         self._ensure_operation_available()
         self._ensure_revision(expected_revision, _MAPPING_REVISION_KEYS)
         new_device_map, new_category_map = self._parse_mapping_rows(data)
-        old_device_map, old_category_map, _ = self._mapping_snapshot()
-
-        known_devices = {
-            row["did"]
-            for row in self._cached_device_rows()
-            if not row.get("missing_from_cloud")
-        }
+        catalog = self._device_catalog()
+        old_device_map, old_category_map = catalog.device_map, catalog.category_map
+        known_devices = catalog.synced_dids()
         # 已有的离线/失联映射仍可原样保留，避免用户为了修改其他设备
         # 而被迫删除旧配置；仅拦截新加入且未在最近同步结果中出现的 DID。
         unknown_dids = sorted(
@@ -1608,17 +1454,13 @@ class MiHomeWebAPI:
         if not hmac.compare_digest(revision, self._speaker_revision()):
             raise WebAPIError("米家账号、设备映射或播报授权已变更，请重新读取授权。", 409)
 
-    def _speaker_model(self, did: str) -> str:
-        models = self._data_manager.load_state().get("did_to_model", {})
-        return models.get(did, "") if isinstance(models, dict) else ""
-
     def _speaker_settings_payload(self, did: str) -> dict[str, Any]:
-        model = self._speaker_model(did)
+        catalog = self._device_catalog()
+        model = catalog.device(did).model
         account = self._client.account_fingerprint()
         control = control_tool_settings(self._config)
-        mapped = self._mapping_snapshot()[0]
         legacy = model == SPEAKER_MODEL and control["enable"] and any(
-            mapped.get(alias) == did for alias in control["allowed_devices"]
+            catalog.device_map.get(alias) == did for alias in control["allowed_devices"]
         )
         return {
             "ok": True, "supported": model == SPEAKER_MODEL, "account_ready": bool(account),
@@ -1646,7 +1488,7 @@ class MiHomeWebAPI:
             account = self._client.account_fingerprint()
             if not account:
                 raise MiHomeAuthError("login_required")
-            if authorized and self._speaker_model(did) != SPEAKER_MODEL:
+            if authorized and self._device_catalog().device(did).model != SPEAKER_MODEL:
                 raise WebAPIError("当前型号尚未适配独立文本播报。", 422)
             settings = speaker_settings(self._config)
             allowed = []
@@ -1682,9 +1524,11 @@ class MiHomeWebAPI:
             account = self._client.account_fingerprint()
 
             def authorized() -> bool:
-                return (hmac.compare_digest(revision, self._speaker_revision())
-                        and self._mapping_snapshot()[0].get(alias) == did
-                        and speaker_allowed(self._config, did, self._speaker_model(did), account))
+                if not hmac.compare_digest(revision, self._speaker_revision()):
+                    return False
+                catalog = self._device_catalog()
+                return (catalog.device_map.get(alias) == did
+                        and speaker_allowed(self._config, did, catalog.device(did).model, account))
 
             if not authorized():
                 raise WebAPIError("该音箱未获得当前米家账号的独立播报授权。", 403)
@@ -1929,8 +1773,9 @@ class MiHomeWebAPI:
     ) -> list[dict[str, str]]:
         if state is None:
             state = self._data_manager.load_state()
-        device_map, category_map, mapping_errors = self._mapping_snapshot()
-        rows = self._cached_device_rows(state)
+        catalog = self._device_catalog(state)
+        device_map, category_map = catalog.device_map, catalog.category_map
+        synced_dids = catalog.synced_dids()
         scenes = self._sanitized_scenes(state)
         checks: list[dict[str, str]] = []
 
@@ -2001,12 +1846,12 @@ class MiHomeWebAPI:
                 login_error,
             )
 
-        if mapping_errors:
+        if catalog.mapping_errors:
             add(
                 "mapping_json",
                 "error",
                 "映射格式",
-                "；".join(mapping_errors),
+                "；".join(catalog.mapping_errors),
             )
         else:
             add(
@@ -2042,7 +1887,7 @@ class MiHomeWebAPI:
                 "设备类别映射一致。",
             )
 
-        missing = [row for row in rows if row.get("missing_from_cloud")]
+        missing = set(device_map.values()) - synced_dids
         if missing:
             add(
                 "missing_devices",
@@ -2050,7 +1895,7 @@ class MiHomeWebAPI:
                 "设备匹配",
                 f"{len(missing)} 个已配置 DID 不在最近同步的设备清单中。",
             )
-        elif rows:
+        elif synced_dids:
             add(
                 "missing_devices",
                 "success",

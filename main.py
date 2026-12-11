@@ -1,5 +1,4 @@
 # -*- coding: utf-8 -*-
-import json
 import shlex
 import re
 from datetime import datetime
@@ -10,6 +9,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.api import logger, AstrBotConfig
 
 from .data_manager import MiHomeDataManager
+from .device_catalog import DeviceBinding, DeviceCatalog
 from .speaker_policy import broadcast_failure, speaker_allowed, validate_broadcast
 from .control_tools import MiHomeControlTools, is_denied_device_action, scene_tool_settings
 from .web_api import MiHomeWebAPI, WebAPIError
@@ -24,7 +24,6 @@ from .mihome_client import (
     MiHomeSceneError,
 )
 from .device_profiles import (
-    normalize_category,
     CAMERA_HLS_MODEL,
     CATEGORY_NONE,
     CATEGORY_AC,
@@ -55,7 +54,6 @@ from .device_profiles import (
     get_device_help_examples,
     get_device_action_examples,
     get_device_help_hints,
-    resolve_effective_category,
     has_model_profile,
     get_model_hidden_props,
 )
@@ -148,35 +146,8 @@ class MiHomeControlPlugin(Star):
             "off": False,
         }
 
-    def _parse_json_map(self, key: str) -> Dict[str, str]:
-        raw = self.config.get(key, "{}")
-        try:
-            parsed = json.loads(raw) if isinstance(raw, str) else raw
-            if not isinstance(parsed, dict):
-                return {}
-            return {
-                str(k).strip(): str(v).strip()
-                for k, v in parsed.items()
-                if str(k).strip() and v is not None
-            }
-        except Exception as e:
-            logger.warning(
-                f"[MiHome] {key} 解析失败: {type(e).__name__}"
-            )
-            return {}
-
-    def _parse_device_map(self) -> Dict[str, str]:
-        return {
-            k: v for k, v in self._parse_json_map("device_map").items()
-            if str(v).strip()
-        }
-
-    def _parse_category_map(self) -> Dict[str, str]:
-        raw_map = self._parse_json_map("device_category_map")
-        normalized = {}
-        for alias, category in raw_map.items():
-            normalized[alias] = normalize_category(category)
-        return normalized
+    def _device_catalog(self) -> DeviceCatalog:
+        return DeviceCatalog(self.config, self.data_manager.load_state)
 
     def _match_device_alias(self, parts: List[str], device_map: Dict[str, str]) -> Tuple[Optional[str], List[str]]:
         if not parts:
@@ -293,26 +264,6 @@ class MiHomeControlPlugin(Star):
     def _readonly_tool_enabled(self) -> bool:
         return self.config.get("enable_readonly_tool") is True
 
-    def _get_cloud_name_by_did(
-        self,
-        did: str,
-        state: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        if state is None:
-            state = self.data_manager.load_state()
-        did_to_name = state.get("did_to_name", {})
-        return str(did_to_name.get(did, "")).strip()
-
-    def _get_model_by_did(
-        self,
-        did: str,
-        state: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        if state is None:
-            state = self.data_manager.load_state()
-        did_to_model = state.get("did_to_model", {})
-        return str(did_to_model.get(did, "")).strip() if isinstance(did_to_model, dict) else ""
-
     def _get_cached_scenes(
         self,
         state: Optional[Dict[str, Any]] = None,
@@ -345,19 +296,11 @@ class MiHomeControlPlugin(Star):
             line += f"  (家庭: {home_name})"
         return line
 
-    def _format_alias_line(
-        self,
-        idx: int,
-        alias: str,
-        did: str,
-        category_map: Dict[str, str],
-        state: Optional[Dict[str, Any]] = None,
-    ) -> str:
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did, state)
-        effective_category = resolve_effective_category(model=model, category=configured_category)
-        cloud_name = self._get_cloud_name_by_did(did, state)
-
+    @staticmethod
+    def _format_alias_line(idx: int, binding: DeviceBinding) -> str:
+        alias = binding.alias
+        cloud_name = binding.device.name
+        effective_category = binding.effective_category
         parts = [f"{idx}. {alias}"]
         if cloud_name and cloud_name != alias:
             parts.append(f"(云端名: {cloud_name})")
@@ -417,15 +360,12 @@ class MiHomeControlPlugin(Star):
     async def _render_readonly_status_by_alias(
         self, alias: str, *, for_webui: bool = False, allow_dynamic: bool = False,
     ) -> str:
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-        state = self.data_manager.load_state()
-
         alias = str(alias or "").strip()
         if not alias:
             return "device_alias 不能为空。"
 
-        if alias not in device_map:
+        catalog = self._device_catalog()
+        if alias not in catalog.device_map:
             if for_webui:
                 raise WebAPIError("无法找到已配置的设备别名。", 404)
             return (
@@ -433,11 +373,9 @@ class MiHomeControlPlugin(Star):
                 f"请先调用 list_configured_mihome_aliases 查看当前可读取的设备别名，并使用其中一个精确别名。"
             )
 
-        did = device_map[alias]
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did, state)
-        effective_category = resolve_effective_category(model=model, category=configured_category)
-        cloud_name = self._get_cloud_name_by_did(did, state)
+        binding = catalog.binding(alias)
+        did, model, cloud_name = binding.device.did, binding.device.model, binding.device.name
+        effective_category = binding.effective_category
 
         dynamic = effective_category == CATEGORY_NONE and (for_webui or allow_dynamic)
         if effective_category == CATEGORY_NONE and not dynamic:
@@ -567,7 +505,6 @@ class MiHomeControlPlugin(Star):
     async def refresh_mihome_devices(self, event: AstrMessageEvent):
         """同步米家设备列表并刷新 DID、model 缓存"""
         yield event.plain_result("⏳ 正在同步设备列表...")
-        device_map = self._parse_device_map()
 
         try:
             devs = await self.web_api.refresh_device_snapshot()
@@ -575,15 +512,14 @@ class MiHomeControlPlugin(Star):
                 yield event.plain_result("✅ 拉取成功，未发现可用设备。")
                 return
 
+            catalog = self._device_catalog()
+            aliases_by_did = catalog.aliases_by_did()
             res = [f"✅ 找到 {len(devs)} 个设备："]
             for i, d in enumerate(devs, 1):
                 did_str = str(d.get("did", "")).strip()
-                cloud_name = str(d.get("name", "未知设备")).strip() or "未知设备"
-
-                model_str = str(d.get("model", "")).strip()
-                if not model_str and did_str:
-                    model_str = self._get_model_by_did(did_str)
-                model_str = model_str or "未知"
+                device = catalog.device(did_str)
+                cloud_name = device.name or "未知设备"
+                model_str = device.model or "未知"
 
                 is_online = d.get("isOnline")
                 if is_online is True:
@@ -593,8 +529,7 @@ class MiHomeControlPlugin(Star):
                 else:
                     status_icon = "⚪"
 
-                aliases = [k for k, v in device_map.items() if str(v).strip() == did_str]
-                alias_str = "/".join(aliases) if aliases else "未配置别名"
+                alias_str = "/".join(aliases_by_did.get(did_str, [])) or "未配置别名"
 
                 res.append(
                     f"{i}. 【{alias_str}】({cloud_name}) [{status_icon}]\n"
@@ -715,10 +650,6 @@ class MiHomeControlPlugin(Star):
     @filter.command("米家详情")
     async def mihome_device_detail(self, event: AstrMessageEvent):
         """查看指定米家设备的能力与实时状态"""
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-        state = self.data_manager.load_state()
-
         msg = event.message_str.strip()
         cmd_prefix = r"^/?米家详情\s*"
         content = re.sub(cmd_prefix, "", msg).strip()
@@ -732,7 +663,8 @@ class MiHomeControlPlugin(Star):
         except Exception:
             parts = content.split()
 
-        alias, _ = self._match_device_alias(parts, device_map)
+        catalog = self._device_catalog()
+        alias, _ = self._match_device_alias(parts, catalog.device_map)
         if not alias:
             yield event.plain_result(
                 "❌ 找不到对应的设备别名。\n"
@@ -741,13 +673,11 @@ class MiHomeControlPlugin(Star):
             )
             return
 
-        did = device_map[alias]
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did, state)
+        binding = catalog.binding(alias)
+        did, model, cloud_name = binding.device.did, binding.device.model, binding.device.name
         model_hit = has_model_profile(model)
         hidden_props = set(get_model_hidden_props(model))
-        category = resolve_effective_category(model=model, category=configured_category)
-        cloud_name = self._get_cloud_name_by_did(did, state)
+        category = binding.effective_category
 
         if category == CATEGORY_NONE:
             yield event.plain_result(f"⏳ 正在探测【{alias}】的能力菜单...")
@@ -908,15 +838,13 @@ class MiHomeControlPlugin(Star):
             yield event.plain_result(self._render_command_help())
             return
 
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-
         try:
             parts = shlex.split(content)
         except Exception:
             parts = content.split()
 
-        alias, _ = self._match_device_alias(parts, device_map)
+        catalog = self._device_catalog()
+        alias, _ = self._match_device_alias(parts, catalog.device_map)
         if not alias:
             yield event.plain_result(
                 "❌ 找不到对应的设备别名。\n"
@@ -924,10 +852,9 @@ class MiHomeControlPlugin(Star):
             )
             return
 
-        did = device_map[alias]
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did)
-        category = resolve_effective_category(model=model, category=configured_category)
+        binding = catalog.binding(alias)
+        model = binding.device.model
+        category = binding.effective_category
 
         if category == CATEGORY_NONE:
             yield event.plain_result(
@@ -1005,9 +932,6 @@ class MiHomeControlPlugin(Star):
     @filter.command("米家控制")
     async def control_mihome_device(self, event: AstrMessageEvent):
         """控制指定米家设备的开关、属性或动作"""
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-
         msg = event.message_str.strip()
         cmd_prefix = r"^/?米家控制\s*"
         content = re.sub(cmd_prefix, "", msg).strip()
@@ -1031,7 +955,8 @@ class MiHomeControlPlugin(Star):
             )
             parts = content.split()
 
-        alias, remaining_parts = self._match_device_alias(parts, device_map)
+        catalog = self._device_catalog()
+        alias, remaining_parts = self._match_device_alias(parts, catalog.device_map)
 
         if not alias:
             yield event.plain_result(
@@ -1044,10 +969,9 @@ class MiHomeControlPlugin(Star):
             yield event.plain_result(f"❌ 请指定控制动作。\n💡 提示: 发送 /米家帮助 {alias} 查看该设备的控制范例。")
             return
 
-        did = device_map[alias]
-        configured_category = normalize_category(category_map.get(alias, CATEGORY_NONE))
-        model = self._get_model_by_did(did)
-        category = resolve_effective_category(model=model, category=configured_category)
+        binding = catalog.binding(alias)
+        did, model = binding.device.did, binding.device.model
+        category = binding.effective_category
         full_command_norm = self._normalize_action_token(" ".join(remaining_parts))
         if model == CAMERA_HLS_MODEL and full_command_norm in CAMERA_HLS_COMMANDS:
             yield event.plain_result(CAMERA_HLS_MANAGEMENT_HINT)
@@ -1179,17 +1103,20 @@ class MiHomeControlPlugin(Star):
     async def _broadcast_by_alias(self, alias: str, message: str) -> str:
         if not isinstance(alias, str) or not alias or alias != alias.strip() or len(alias) > 128:
             return "请提供已保存的精确设备别名。"
-        did = self._parse_device_map().get(alias)
+        catalog = self._device_catalog()
+        did = catalog.device_map.get(alias)
         account = self.client.account_fingerprint()
 
-        def authorized() -> bool:
+        def authorized(current: DeviceCatalog | None = None) -> bool:
+            if current is None:
+                current = self._device_catalog()
             return bool(did) and (
-                self._parse_device_map().get(alias) == did
+                current.device_map.get(alias) == did
                 and account == self.client.account_fingerprint()
-                and speaker_allowed(self.config, did, self._get_model_by_did(did), account)
+                and speaker_allowed(self.config, did, current.device(did).model, account)
             )
 
-        if not authorized():
+        if not authorized(catalog):
             return "该音箱尚未获得独立播报授权，请在米家管理的设备状态页授权。"
         try:
             message = validate_broadcast(message)
@@ -1218,7 +1145,7 @@ class MiHomeControlPlugin(Star):
         content = re.sub(r"^/?米家播报(?:\s+|$)", "", event.message_str.strip())
         matches = [
             (len(prefix), alias)
-            for alias in self._parse_device_map()
+            for alias in self._device_catalog().device_map
             for prefix in (alias, f'"{alias}"', f"'{alias}'")
             if content.startswith(prefix) and content[len(prefix):len(prefix) + 1].isspace()
         ]
@@ -1254,25 +1181,13 @@ class MiHomeControlPlugin(Star):
         if not self._readonly_tool_enabled():
             return "米家设备只读 Tool 当前未启用。"
 
-        device_map = self._parse_device_map()
-        category_map = self._parse_category_map()
-        state = self.data_manager.load_state()
-
-        if not device_map:
+        catalog = self._device_catalog()
+        if not catalog.device_map:
             return "当前没有已配置的米家设备别名，请先在插件配置的 device_map 中添加别名。"
 
-        lines = [f"当前已配置 {len(device_map)} 个米家设备别名："]
-        for idx, alias in enumerate(sorted(device_map.keys()), 1):
-            did = device_map[alias]
-            lines.append(
-                self._format_alias_line(
-                    idx,
-                    alias,
-                    did,
-                    category_map,
-                    state,
-                )
-            )
+        lines = [f"当前已配置 {len(catalog.device_map)} 个米家设备别名："]
+        for idx, alias in enumerate(sorted(catalog.device_map), 1):
+            lines.append(self._format_alias_line(idx, catalog.binding(alias)))
 
         lines.append("")
         lines.append("说明：只读查询工具只能从以上别名中检索设备。")

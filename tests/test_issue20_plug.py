@@ -43,6 +43,7 @@ def load_plugin_class():
     namespace = {
         **vars(profiles), **vars(client_module),
         "json": json, "re": re, "shlex": shlex, "datetime": datetime,
+        "DeviceCatalog": control_module.DeviceCatalog,
         "is_denied_device_action": control_module.is_denied_device_action,
     }
     exec(compile(

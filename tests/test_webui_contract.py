@@ -507,12 +507,12 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertEqual(plugin.config.save_count, 1)
 
     def test_plug_category_roundtrips_and_matches_reported_model(self):
-        api, _plugin = self.build_api()
+        api, _plugin = self.build_api(state={"did_to_model": {"123": "cuco.plug.v3"}})
         _devices, categories = api._parse_mapping_rows({"mappings": [
             {"alias": "插座", "did": "123", "category": "插座类别"},
         ]})
         self.assertEqual(categories["插座"], "插座类别")
-        rows = api._build_device_rows([{"did": "123", "model": "cuco.plug.v3"}])
+        rows = asyncio.run(api.get_devices())["payload"]["devices"]
         self.assertTrue(rows[0]["profile_matched"])
         self.assertIn("插座类别", self.web.CATEGORY_OPTIONS)
         script = (PAGE_DIR / "app.js").read_text(encoding="utf-8")
@@ -689,10 +689,10 @@ class WebAPIBehaviorTests(unittest.TestCase):
             config={"device_map": {"共享灯": "shared-a", "空别名": "", "无设备": None}},
             state={"did_to_name": {"own-a": "新名称", "shared-a": "共享灯"}},
         )
-        api._device_snapshot = [
+        api._device_snapshot = api._compact_device_snapshot([
             {"did": "own-a", "name": "旧名称", "isOnline": True},
             {"did": "old-a", "name": "已移除"},
-        ]
+        ])
 
         rows = {row["did"]: row for row in api._cached_device_rows()}
 
@@ -702,18 +702,23 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertIsNone(rows["shared-a"]["online"])
         self.assertFalse(rows["shared-a"].get("missing_from_cloud", False))
 
-    def test_status_endpoint_reuses_one_state_snapshot(self):
+    def test_status_counts_cached_and_configured_devices_without_building_rows(self):
         api, plugin = self.build_api(
+            config={"device_map": {"客厅灯": "did-1", "备用灯": "did-1", "旧设备": "gone"}},
             state={
-                "did_to_name": {"did-1": "客厅灯"},
+                "did_to_name": {"did-1": "客厅灯", "did-2": "插座"},
                 "did_to_model": {"did-1": "example.light.v1"},
                 "scenes": [],
             }
         )
 
-        response = asyncio.run(api.get_status())
+        with patch.object(api, "_cached_device_rows", side_effect=AssertionError("detail rows")):
+            response = asyncio.run(api.get_status())
 
         self.assertTrue(response["payload"]["ok"])
+        self.assertEqual(response["payload"]["summary"]["cloud_device_count"], 2)
+        self.assertEqual(response["payload"]["summary"]["configured_alias_count"], 3)
+        self.assertEqual(response["payload"]["summary"]["unmapped_device_count"], 1)
         self.assertEqual(plugin.data_manager.load_count, 1)
 
     def test_status_keeps_cloud_failure_out_of_authorization_state(self):
@@ -751,7 +756,7 @@ class WebAPIBehaviorTests(unittest.TestCase):
             "auth_exists": None, "credential_storage_error": message,
         })
         plugin.client.logout = AsyncMock(side_effect=self.web.MiHomeCredentialStorageError(message))
-        api._device_snapshot = [{"did": "123", "name": "现有设备"}]
+        api._device_snapshot = {"123": (True, False)}
         response = asyncio.run(api.get_status())
         auth = response["payload"]["auth"]
         self.assertEqual(auth["credential_state"], "attention")
@@ -760,7 +765,7 @@ class WebAPIBehaviorTests(unittest.TestCase):
         response = asyncio.run(self.web._safe_handler(api.logout)())
         self.assertEqual(response["status_code"], 503)
         self.assertEqual(response["payload"]["error"], message)
-        self.assertEqual(api._device_snapshot, [{"did": "123", "name": "现有设备"}])
+        self.assertEqual(api._device_snapshot, {"123": (True, False)})
 
     def test_auth_poll_prefers_current_terminal_login_detail(self):
         api, plugin = self.build_api()
@@ -877,11 +882,7 @@ class WebAPIBehaviorTests(unittest.TestCase):
             ]
         )
 
-        self.assertEqual(
-            set(snapshot[0]),
-            {"did", "name", "model", "spec_type", "isOnline", "isShared"},
-        )
-        self.assertTrue(snapshot[0]["isShared"])
+        self.assertEqual(snapshot, {"did-1": (True, True)})
 
     def test_login_payload_hides_raw_url_and_blocks_parallel_operations(self):
         api, _plugin = self.build_api()
@@ -1073,20 +1074,14 @@ class WebAPIBehaviorTests(unittest.TestCase):
                 return {"auth_exists": False}
 
         plugin.client = LogoutClient()
-        api._device_snapshot = [
-            {
-                "did": "123",
-                "name": "旧账号设备",
-                "model": "old.model",
-            }
-        ]
+        api._device_snapshot = {"123": (False, True)}
         api._device_snapshot_at = "2026-07-24 12:00:00"
         self.set_request_payload({"confirm": "退出登录"})
 
         response = asyncio.run(api.logout())
 
         self.assertTrue(response["payload"]["credential_removed"])
-        self.assertEqual(api._device_snapshot, [])
+        self.assertEqual(api._device_snapshot, {})
         self.assertEqual(api._device_snapshot_at, "")
         self.assertIn("旧账号设备", plugin.config["device_map"])
         self.assertIn("旧账号设备", plugin.config["device_category_map"])
