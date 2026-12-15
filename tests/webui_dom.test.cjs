@@ -315,3 +315,37 @@ test("speaker validation and cloud errors appear near the send button", async (t
   assert.equal(find("#device-extra-message").textContent, "");
   assert.equal(sends, 1);
 });
+
+test("activity checks are explicit and untrusted labels remain text", async (t) => {
+  let checks = 0;
+  const { find, window } = await openPage(t, {
+    get: async () => ({ ok: true }),
+    post: async (endpoint) => {
+      assert.equal(endpoint, "activity/check");
+      checks += 1;
+      return { ok: true, enabled: true, total: 2, checked_at: "2026-12-15 08:00:00",
+        devices: [{ device: "<img onerror=alert(1)>", online: false, issues: ["离线"] },
+          { device: "温度计", online: true, issues: ["低电量 17%"] }],
+        changes: [{ device: "温度计", detail: "新增 1 项", time: "昨天" }],
+        records: [
+          { device: "客厅灯", operation: "开关", status: "cloud_confirmed", readback: "different", duration_ms: 260 },
+          { device: "插座", operation: "开关", status: "cloud_confirmed", readback: "matched", duration_ms: 200 },
+        ] };
+    },
+  });
+  find('[data-view="activity"]').click();
+  await tick();
+  assert.equal(checks, 0);
+  find("#scan-home").click();
+  await tick();
+  assert.equal(checks, 1);
+  assert.equal(find("#activity-devices img"), null);
+  assert.match(find("#activity-devices").textContent, /低电量 17%/);
+  assert.match(find("#activity-changes").textContent, /新增/);
+  assert.match(find("#activity-summary").textContent, /2 台异常/);
+  const filter = find("#activity-filter");
+  filter.value = "attention";
+  filter.dispatchEvent(new window.Event("change"));
+  assert.match(find("#activity-records").textContent, /回读不一致.*260 ms/);
+  assert.doesNotMatch(find("#activity-records").textContent, /插座/);
+});

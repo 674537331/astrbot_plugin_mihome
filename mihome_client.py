@@ -15,7 +15,7 @@ import time
 from collections import OrderedDict
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
 from pathlib import Path
@@ -49,12 +49,10 @@ except (ImportError, OSError) as exc:
         ) from exc
     raise
 
-from ._upstream_logs import silence_mijiaapi_logs
+from .property_review import review_states
+from .activity import Activity, health_fields, health_result
+from ._upstream_logs import call_private
 from ._auth_storage import is_link_or_reparse_point, save_auth_data
-
-# 固定版本的导入不执行业务请求；在创建实例前静默其原文日志，防止
-# DEBUG 的令牌/请求体及 WARNING 的设备标识/控制值进入日志。
-silence_mijiaapi_logs()
 
 try:
     from requests.exceptions import (
@@ -163,6 +161,7 @@ class PreparedProperty:
     generation: int
     spec: dict | None
     request: dict
+    receipt: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 class MiHomeClient:
@@ -208,7 +207,14 @@ class MiHomeClient:
                 ),
             )
 
+    @property
+    def activity(self) -> Activity:
+        if not hasattr(self, "_activity"):
+            self._activity = Activity()
+        return self._activity
+
     def _initialize_api(self) -> None:
+        self._activity = Activity()
         self._clear_prepared_device_cache()
         self._status_snapshots = OrderedDict()
         self._observed_history = OrderedDict()
@@ -219,7 +225,7 @@ class MiHomeClient:
             raise MiHomeClientError(
                 "登录凭证存储路径安全检查失败，请检查数据目录权限"
             )
-        api = mijiaAPI(self.data_manager.get_auth_path())
+        api = call_private(mijiaAPI, self.data_manager.get_auth_path())
         self._configure_api_instance(api)
         self.api = api
 
@@ -413,7 +419,7 @@ class MiHomeClient:
         """等待同步调用真正结束，避免超时后后台线程继续操作设备。"""
 
         task = asyncio.create_task(
-            asyncio.to_thread(func, *args, **kwargs),
+            asyncio.to_thread(call_private, func, *args, **kwargs),
         )
         try:
             try:
@@ -641,21 +647,22 @@ class MiHomeClient:
         return True
 
     @staticmethod
+    def _response_code(item: dict) -> int | None:
+        code = item.get("code")
+        if type(code) is int:
+            return code
+        if isinstance(code, str) and re.fullmatch(r"-?[0-9]{1,12}", code):
+            return int(code)
+        return None
+
+    @staticmethod
     def _control_outcome(response: Any, method: dict) -> ControlOutcome:
         """Check a single result and any target identifiers returned by the SDK."""
-        def parse_code(item: dict) -> int | None:
-            code = item.get("code")
-            if type(code) is int:
-                return code
-            if isinstance(code, str) and re.fullmatch(r"-?[0-9]{1,12}", code):
-                return int(code)
-            return None
-
         envelope_code = None
         if isinstance(response, dict) and "result" in response:
             if not MiHomeClient._matches_control_target(response, method):
                 return ControlOutcome.UNKNOWN
-            envelope_code = parse_code(response)
+            envelope_code = MiHomeClient._response_code(response)
             if "code" in response and envelope_code is None:
                 return ControlOutcome.UNKNOWN
             if envelope_code not in (None, 0, 1):
@@ -665,7 +672,7 @@ class MiHomeClient:
             response = response[0] if len(response) == 1 else None
         if not isinstance(response, dict) or not MiHomeClient._matches_control_target(response, method):
             return ControlOutcome.UNKNOWN
-        code = parse_code(response)
+        code = MiHomeClient._response_code(response)
         if code is None:
             return ControlOutcome.UNKNOWN
         if code not in (0, 1):
@@ -683,7 +690,15 @@ class MiHomeClient:
             warn_after=5.0, operation="保存米家控制状态",
         )
 
-    async def _send_control(self, handler, method: dict, device_name: str, operation: str) -> tuple[ControlOutcome, Any]:
+    async def _send_control(self, handler, method: dict, device_name: str, operation: str,
+                            *, receipt=None) -> tuple[ControlOutcome, Any]:
+        label = device_name if device_name != method.get("did") else "未命名设备"
+        with self.activity.dispatch(label, operation, receipt=receipt) as entry:
+            outcome, response = await self._dispatch_control(handler, method, device_name, operation)
+            entry["status"] = str(outcome)
+            return outcome, response
+
+    async def _dispatch_control(self, handler, method, device_name, operation):
         try:
             response = await self._run_sync_call(handler, method, warn_after=15.0, operation=operation)
         except DeviceNotFoundError:
@@ -1370,6 +1385,7 @@ class MiHomeClient:
             self._initialize_api()
 
             state_cleared = self.data_manager.update_state(
+                home_subscription={},
                 last_login_at="",
                 last_login_error="",
                 last_shared_error="",
@@ -1573,6 +1589,47 @@ class MiHomeClient:
                     self._finish_login_attempt(proc, login_generation),
                 )
 
+    async def read_presence(self, dids: set[str]) -> dict:
+        """Reuse account-bound directory snapshots without overwriting user mappings."""
+        async with self._api_operation():
+            found = {}
+            try:
+                for key, getter, label in (
+                    ("own", self.api.get_devices_list, "自有设备列表"),
+                    ("shared", getattr(self.api, "get_shared_devices_list", None), "共享设备列表"),
+                ):
+                    if not callable(getter) or (key == "shared" and dids <= found.keys()):
+                        continue
+                    rows, _, _ = await self._run_sync_call(
+                        self._get_device_directory, key, getter, label,
+                        warn_after=20.0, operation="检查在线状态",
+                    )
+                    for row in rows:
+                        if row["did"] in dids:
+                            found.setdefault(row["did"], row["isOnline"])
+            except LoginError as exc:
+                raise MiHomeAuthError("login_expired") from exc
+            return found
+
+    async def read_health(self, did: str) -> dict:
+        """Probe diagnostic scalars without modifying user read/write permissions."""
+        async with self._api_operation():
+            try:
+                device = await self._run_sync_call(
+                    self._prepare_device_sync, did, warn_after=15.0, operation="准备异常检查",
+                )
+                self.activity.observe(did, device)
+                fields = health_fields(device)
+                response = []
+                if fields:
+                    response = await self._run_sync_call(
+                        self.api.get_devices_prop, [method for _, method in fields],
+                        warn_after=15.0, operation="检查电量与故障",
+                    )
+                return health_result(fields, response, self._response_code)
+            except LoginError as exc:
+                raise MiHomeAuthError("login_expired") from exc
+
     async def get_devices(self) -> List[Dict[str, Any]]:
         self._check_idle()
         self._check_api()
@@ -1769,22 +1826,24 @@ class MiHomeClient:
                 logger.info(
                     f"[MiHome] 执行场景: {scene_name or '未命名场景'}"
                 )
-                try:
-                    result = await self._run_sync_call(
-                        self.api.run_scene,
-                        scene_id=scene_id,
-                        home_id=home_id,
-                        warn_after=20.0,
-                        operation="执行场景",
-                    )
-                except (asyncio.CancelledError, asyncio.TimeoutError, RequestException, json.JSONDecodeError) as exc:
-                    await self._persist_control_result(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
-                    if isinstance(exc, asyncio.CancelledError):
-                        raise
-                    raise MiHomeSceneError("scene_unconfirmed") from exc
-                if result is not True:
-                    await self._persist_control_result(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
-                    raise MiHomeSceneError("scene_unconfirmed")
+                with self.activity.dispatch(scene_name or "未命名场景", "执行场景") as entry:
+                    try:
+                        result = await self._run_sync_call(
+                            self.api.run_scene,
+                            scene_id=scene_id,
+                            home_id=home_id,
+                            warn_after=20.0,
+                            operation="执行场景",
+                        )
+                    except (asyncio.CancelledError, asyncio.TimeoutError, RequestException, json.JSONDecodeError) as exc:
+                        await self._persist_control_result(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
+                        if isinstance(exc, asyncio.CancelledError):
+                            raise
+                        raise MiHomeSceneError("scene_unconfirmed") from exc
+                    if result is not True:
+                        await self._persist_control_result(f"scene:{scene_name or scene_id}", ControlOutcome.UNKNOWN)
+                        raise MiHomeSceneError("scene_unconfirmed")
+                    entry["status"] = str(ControlOutcome.CONFIRMED)
                 await self._run_sync_call(
                     self.data_manager.update_state,
                     warn_after=5.0, operation="保存米家场景状态",
@@ -1882,6 +1941,7 @@ class MiHomeClient:
                     "readable": readable,
                     "actions": actions,
                 }
+                self.activity.observe(did, device)
                 if include_metadata:
                     result["metadata"] = self._public_capability_metadata(device)
                 return result
@@ -2226,7 +2286,7 @@ class MiHomeClient:
                             )
                             if (
                                 not isinstance(item, dict)
-                                or type(item.get("code")) is not int or item["code"] != 0
+                                or self._response_code(item) != 0
                                 or item.get("value") is None
                             ):
                                 result["readable_keys"].append(norm_k)
@@ -2351,7 +2411,7 @@ class MiHomeClient:
 
     async def verify_property_states(
         self, did: str, properties: list[tuple[str, Any, PreparedProperty | None]],
-        *, expected_model: str, authorization_guard=None,
+        *, expected_model: str | None, authorization_guard=None,
     ) -> list[str]:
         """Read the final state of a batch without retrying writes or disclosing values."""
         results = ["unavailable"] * len(properties)
@@ -2381,7 +2441,7 @@ class MiHomeClient:
             items = response if isinstance(response, list) else [response]
             for index, method, expected in checks:
                 matches = [item for item in items if isinstance(item, dict)
-                           and type(item.get("code")) is int and item["code"] == 0
+                           and self._response_code(item) == 0
                            and method.keys() <= item.keys() and self._matches_control_target(item, method)]
                 if len(matches) != 1 or matches[0].get("value") is None:
                     continue
@@ -2402,6 +2462,32 @@ class MiHomeClient:
         *, expected_model: str | None = None, authorization_guard=None,
         prepared: PreparedProperty | None = None,
     ) -> ControlOutcome:
+        outcome, _, _ = await self._write_property(
+            did, prop, value, device_name, expected_model=expected_model,
+            authorization_guard=authorization_guard, prepared=prepared,
+        )
+        return outcome
+
+    async def set_property_reviewed(
+        self, did: str, prop: str | None, value: Any, device_name: str, *,
+        expected_model: str | None, authorization_guard: Callable[[], bool],
+    ) -> tuple[ControlOutcome, str]:
+        """Chat controls resolve primary power once, then check that exact target."""
+        outcome, resolved, plan = await self._write_property(
+            did, prop, value, device_name, expected_model=expected_model,
+            authorization_guard=authorization_guard, prepared=None, review_unknown=True,
+        )
+        [state] = await review_states(
+            self, did, [(resolved, value, plan)], expected_model=expected_model,
+            authorized=authorization_guard,
+        )
+        return outcome, state
+
+    async def _write_property(
+        self, did: str, prop: str | None, value: Any, device_name: str, *,
+        expected_model: str | None, authorization_guard, prepared: PreparedProperty | None,
+        review_unknown: bool = False,
+    ) -> tuple[ControlOutcome, str, PreparedProperty]:
         """Write a verified property, or resolve the main power property inside the API lock."""
         self._check_idle()
         self._check_api()
@@ -2432,10 +2518,20 @@ class MiHomeClient:
                 )
                 if authorization_guard is not None and not authorization_guard():
                     raise MiHomeControlError("control_permission_changed")
-                outcome, _ = await self._send_control(
-                    self.api.set_devices_prop, method, device_name or did, "下发属性控制",
+                plan = prepared or PreparedProperty(
+                    self.api, getattr(self, "_login_generation", 0),
+                    getattr(device, "_miot_spec_metadata", None), dict(method),
                 )
-                return outcome
+                try:
+                    outcome, _ = await self._send_control(
+                        self.api.set_devices_prop, method, device_name or did, f"属性 · {prop}",
+                        receipt=plan.receipt,
+                    )
+                except MiHomeControlError as exc:
+                    if not review_unknown or str(exc) != "operation_outcome_unknown":
+                        raise
+                    outcome = ControlOutcome.UNKNOWN
+                return outcome, prop, plan
         except Exception as e:
             self._handle_control_exception(e, device_name or did)
 
@@ -2468,7 +2564,7 @@ class MiHomeClient:
                 if authorization_guard is not None and not authorization_guard():
                     raise MiHomeControlError("control_permission_changed")
                 outcome, _ = await self._send_control(
-                    self.api.run_action, method, device_name or did, "下发设备动作",
+                    self.api.run_action, method, device_name or did, f"动作 · {action}",
                 )
                 return outcome
         except Exception as e:
@@ -2534,7 +2630,7 @@ class MiHomeClient:
                         for item in in_params
                     ]
                 outcome, _ = await self._send_control(
-                    self.api.run_action, method, device_name or did, "下发带参动作",
+                    self.api.run_action, method, device_name or did, f"动作 · {action}",
                 )
                 return outcome
         except Exception as e:
@@ -2637,7 +2733,7 @@ class MiHomeClient:
                 if start:
                     method["in"] = [1]
                 outcome, response = await self._send_control(
-                    self.api.run_action, method, device_name, "更新摄像头取流",
+                    self.api.run_action, method, device_name, "启动取流" if start else "停止取流",
                 )
                 if not isinstance(response, dict) or not outcome:
                     raise MiHomeControlError("camera_stream_unconfirmed")
@@ -2740,3 +2836,4 @@ class MiHomeClient:
             self._observed_history = OrderedDict()
             self._broadcast_cooldowns = {}
             self.api = None
+            self._activity = Activity()

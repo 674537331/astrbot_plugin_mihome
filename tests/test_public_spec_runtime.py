@@ -120,7 +120,8 @@ async def exercise_runtime(scratch):
     plugin.action_alias = {"开": True, "关": False}
     confirmed = client_module.ControlOutcome.CONFIRMED
     plugin.client = types.SimpleNamespace(
-        control_power=AsyncMock(return_value=confirmed),
+        api=object(),
+        set_property_reviewed=AsyncMock(return_value=(confirmed, "matched")),
         set_property=AsyncMock(return_value=confirmed),
         run_action=AsyncMock(return_value=confirmed),
         get_device_capabilities=AsyncMock(
@@ -136,13 +137,18 @@ async def exercise_runtime(scratch):
         event = types.SimpleNamespace(message_str=message, plain_result=str)
         assert "云端确认" in [reply async for reply in plugin.control_mihome_device(event)][-1]
     plugin.client.get_device_capabilities.assert_not_awaited()
-    plugin.client.control_power.assert_awaited_once_with("air", True, "客厅空调")
-    plugin.client.set_property.assert_awaited_once_with("air", "target_temperature", 26, "客厅空调")
+    writes = plugin.client.set_property_reviewed.await_args_list
+    assert [call.args for call in writes] == [
+        ("air", None, True, "客厅空调"), ("air", "target_temperature", 26, "客厅空调"),
+    ]
+    assert all(call.kwargs["authorization_guard"]() for call in writes)
+    assert all(call.kwargs["expected_model"] == "viomi.aircondition.y71" for call in writes)
     assert plugin.client.run_action.await_count == 1
     event = types.SimpleNamespace(message_str="/米家控制 扫地机 example-action", plain_result=str)
     assert "云端确认" in [reply async for reply in plugin.control_mihome_device(event)][-1]
     plugin.client.get_device_capabilities.assert_awaited_once_with("vacuum", include_action_aliases=True)
-    plugin.client.run_action.assert_awaited_with("vacuum", "example-action", "扫地机")
+    assert plugin.client.run_action.await_args.args == ("vacuum", "example-action", "扫地机")
+    assert plugin.client.run_action.await_args.kwargs["authorization_guard"]()
     event.message_str = "/米家控制 扫地机 execute-text-directive"
     assert "不支持" in [reply async for reply in plugin.control_mihome_device(event)][-1]
     assert plugin.client.run_action.await_count == 2
@@ -234,11 +240,17 @@ async def exercise_runtime(scratch):
     assert speaker.prop_list["mute"].method == {"siid": 2, "piid": 2}
     assert speaker.prop_list["microphone-mute"].method == {"siid": 4, "piid": 1}
 
+    assert "测试播报" not in json.dumps(list(client.activity.records), ensure_ascii=False)
+    assert client.activity.records[0]["operation"] == "文本播报"
+    assert set(await client.read_presence({"101", "speaker"})) == {"101", "speaker"}
+    assert (await client.read_health("101"))["checked"] >= 0
+    assert "101" in client.activity.baselines
     energy = await client.get_cloud_energy_history("energy", 30)
     assert energy["points"][0]["value"] == 3.2
     assert requests[-1][0] == "/v2/user/statistics"
     assert requests[-1][1]["key"] == "7.1"
     await client.terminate()
+    assert not client.activity.records and not client.activity.baselines
 
 
 async def exercise_device_catalog(main, plugin):

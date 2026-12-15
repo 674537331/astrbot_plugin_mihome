@@ -15,7 +15,8 @@ from typing import Any, Dict, List, Optional
 
 from astrbot.api import logger
 
-from .device_catalog import DeviceBinding, DeviceCatalog
+from .property_review import review_states
+from .device_catalog import DeviceBinding, DeviceCatalog, find_aliases
 from .device_profiles import (
     get_device_action_map,
     get_device_detail_actions,
@@ -309,8 +310,8 @@ class MiHomeControlTools:
 
         if type(offset) is not int or offset < 0 or type(limit) is not int or not 1 <= limit <= 50 or not isinstance(query, str) or len(query) > 100:
             return "分页参数无效：offset >= 0，limit 为 1–50，query 最长 100 字。"
-        aliases = [alias for alias in self.settings()["allowed_devices"] if query.casefold() in alias.casefold()]
         catalog = DeviceCatalog(self.plugin.config, self.plugin.data_manager.load_state)
+        aliases = find_aliases(catalog, query, allowed=self.settings()["allowed_devices"])
         rows = []
         for alias in aliases[offset:offset + limit]:
             if alias not in catalog.device_map:
@@ -336,7 +337,7 @@ class MiHomeControlTools:
                 "devices": rows,
                 "total": len(aliases),
                 "next_offset": offset + limit if offset + limit < len(aliases) else None,
-                "notice": "仅列出管理员配置的控制白名单；结果不包含 DID。",
+                "notice": "仅列出控制白名单。搜索只用于发现候选，歧义时须询问用户，禁止猜测控制目标。",
             },
             ensure_ascii=False,
         )
@@ -567,7 +568,7 @@ class MiHomeControlTools:
         event: Any,
         alias: str,
         operations: Any,
-        verify_state: bool = False,
+        verify_state: bool = True,
     ) -> str:
         denied = self.check_access(event)
         if denied:
@@ -617,13 +618,6 @@ class MiHomeControlTools:
         if self._execution_lock.locked():
             return "已有米家设备控制任务正在执行，请等待完成后再试。"
         async with self._execution_lock:
-            rate_limit_error = self._reserve_execution(
-                device["did"],
-                device["alias"],
-            )
-            if rate_limit_error:
-                return rate_limit_error
-
             try:
                 plans = await self.plugin.client.preflight_properties(
                     device["did"], translated, expected_model=device["model"],
@@ -632,66 +626,67 @@ class MiHomeControlTools:
                     raise ValueError("incomplete preflight")
             except Exception as exc:
                 return "批次预校验失败，未下发任何控制。" + self._format_client_error(exc)
+            rate_limit_error = self._reserve_execution(
+                device["did"],
+                device["alias"],
+            )
+            if rate_limit_error:
+                return rate_limit_error
+
             results = []
             pending_readbacks = []
             def authorized() -> bool:
                 return self._authorization_unchanged(event, device)
 
-            for index, (item, plan) in enumerate(zip(translated, plans)):
-                stop_reason = ""
-                try:
-                    if not authorized():
-                        raise MiHomeControlError("control_permission_changed")
-                    outcome = await self.plugin.client.set_property(
-                        device["did"],
-                        item["property"],
-                        item["value"],
-                        device["alias"],
-                        expected_model=device["model"],
-                        prepared=plan,
-                        authorization_guard=authorized,
-                    )
-                    result = {"property": item["display_name"],
-                              "status": "success" if outcome else "unconfirmed",
-                              "cloud_status": str(outcome)}
-                    results.append(result)
-                    if verify_state:
-                        pending_readbacks.append((result, (item["property"], item["value"], plan)))
-                    if outcome is ControlOutcome.UNKNOWN:
-                        stop_reason = "上一条控制结果未知，请先核对设备状态。"
-                except Exception as exc:
-                    reason = self._format_client_error(exc)
-                    code = str(exc) if isinstance(exc, MiHomeControlError) else ""
-                    blocked = code in {
-                        "control_permission_changed", "control_target_changed", "device_model_changed",
-                    }
-                    failure = {"property": item["display_name"], "status": "failed", "reason": reason}
-                    if blocked:
-                        failure["status"] = "not_sent"
-                    elif code == "operation_outcome_unknown":
-                        failure.update(status="unconfirmed", cloud_status=ControlOutcome.UNKNOWN)
-                    results.append(failure)
-                    if blocked or code == "operation_outcome_unknown" or isinstance(
-                        exc, (MiHomeAuthError, MiHomeCredentialStorageError),
-                    ):
-                        stop_reason = reason
-                if stop_reason:
-                    results.extend({"property": pending["display_name"], "status": "not_sent",
-                                    "reason": stop_reason} for pending in translated[index + 1:])
-                    break
-            if pending_readbacks and authorized():
-                try:
-                    readbacks = await self.plugin.client.verify_property_states(
-                        device["did"], [target for _, target in pending_readbacks],
-                        expected_model=device["model"], authorization_guard=authorized,
-                    )
-                    if len(readbacks) != len(pending_readbacks):
-                        raise ValueError("incomplete property readback")
-                except Exception:
-                    readbacks = ["unavailable"] * len(pending_readbacks)
-                for (result, _), readback in zip(pending_readbacks, readbacks):
-                    result["readback"] = readback
-            self._last_execution_at[device["did"]] = time.monotonic()
+            try:
+                for index, (item, plan) in enumerate(zip(translated, plans)):
+                    stop_reason = ""
+                    try:
+                        if not authorized():
+                            raise MiHomeControlError("control_permission_changed")
+                        outcome = await self.plugin.client.set_property(
+                            device["did"],
+                            item["property"],
+                            item["value"],
+                            device["alias"],
+                            expected_model=device["model"],
+                            prepared=plan,
+                            authorization_guard=authorized,
+                        )
+                        result = {"property": item["display_name"],
+                                  "status": "success" if outcome else "unconfirmed",
+                                  "cloud_status": str(outcome)}
+                        results.append(result)
+                        if verify_state:
+                            pending_readbacks.append((result, (item["property"], item["value"], plan)))
+                        if outcome is ControlOutcome.UNKNOWN:
+                            stop_reason = "上一条控制结果未知，请先核对设备状态。"
+                    except Exception as exc:
+                        reason = self._format_client_error(exc)
+                        code = str(exc) if isinstance(exc, MiHomeControlError) else ""
+                        blocked = code in {
+                            "control_permission_changed", "control_target_changed", "device_model_changed",
+                        }
+                        failure = {"property": item["display_name"], "status": "failed", "reason": reason}
+                        if blocked:
+                            failure["status"] = "not_sent"
+                        elif code == "operation_outcome_unknown":
+                            failure.update(status="unconfirmed", cloud_status=ControlOutcome.UNKNOWN)
+                            if verify_state:
+                                pending_readbacks.append((failure, (item["property"], item["value"], plan)))
+                        results.append(failure)
+                        if blocked or code == "operation_outcome_unknown" or isinstance(
+                            exc, (MiHomeAuthError, MiHomeCredentialStorageError),
+                        ):
+                            stop_reason = reason
+                    if stop_reason:
+                        results.extend({"property": pending["display_name"], "status": "not_sent",
+                                        "reason": stop_reason} for pending in translated[index + 1:])
+                        break
+                if pending_readbacks:
+                    await self._review_writes(device, pending_readbacks, authorized)
+            finally:
+                self._last_execution_at[device["did"]] = time.monotonic()
 
         success_count = sum(
             1 for item in results if item["status"] == "success"
@@ -705,18 +700,33 @@ class MiHomeControlTools:
                 "summary": {
                     "success": success_count,
                     "unconfirmed": unconfirmed_count,
+                    "matched": sum(row.get("readback") == "matched" for row in results),
+                    "different": sum(row.get("readback") == "different" for row in results),
+                    "unavailable": sum(row.get("readback") == "unavailable" for row in results),
                     "failed": sum(item["status"] == "failed" for item in results),
                     "not_sent": sum(item["status"] == "not_sent" for item in results),
                     "atomic": False,
                 },
                 "results": results,
                 "notice": (
-                    "success 仅表示云端确认；unconfirmed 不代表设备完成。"
-                    "readback=matched 表示单次状态读取与目标一致，非物理效果保证。"
+                    "success 仅表示云端确认。matched 表示读到目标状态。different 表示复核不一致，"
+                    "unavailable 表示无法核实。未匹配时不得声称设备已完成操作，不自动重发。"
                 ),
             },
             ensure_ascii=False,
         )
+
+    async def _review_writes(self, device, pending, authorized):
+        states = await review_states(
+            self.plugin.client, device["did"], [target for _, target in pending],
+            expected_model=device["model"], authorized=authorized,
+        )
+        for (result, _), state in zip(pending, states):
+            result["readback"] = state
+            if state != "matched":
+                result["status"] = "unconfirmed"
+                result["reason"] = ("当前状态仍与目标不一致，请核对设备。"
+                                    if state == "different" else "无法核实设备当前状态。")
 
     @staticmethod
     def _coerce_parameter(value: Any, schema: Dict[str, Any]) -> Any:

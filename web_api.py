@@ -421,6 +421,9 @@ class MiHomeWebAPI:
                     "[MiHome WebUI] 登出时回收登录任务异常: %s",
                     type(exc).__name__,
                 )
+        monitor = getattr(self.plugin, "monitor", None)
+        if monitor is not None:
+            await monitor.stop()
         self._clear_account_runtime_state()
 
     async def logout_account(self) -> bool:
@@ -459,6 +462,8 @@ class MiHomeWebAPI:
                 description,
             )
 
+        register("GET", "/activity", self.get_activity, "米家 WebUI：设备异常与最近记录")
+        register("POST", "/activity/check", self.check_activity, "米家 WebUI：只读检查设备异常")
         register("GET", "/status", self.get_status, "米家 WebUI：概览")
         register("POST", "/auth/start", self.start_login, "米家 WebUI：开始扫码登录")
         register(
@@ -780,6 +785,20 @@ class MiHomeWebAPI:
             "status": "success",
             "message": "授权成功。",
         }
+
+    async def get_activity(self):
+        return _sensitive_json_response({"ok": True, **self.plugin.monitor.report()})
+
+    async def check_activity(self):
+        if self.plugin.monitor.lock.locked():
+            raise WebAPIError("设备检查正在进行，请稍后刷新。", 409)
+        try:
+            report = await self.plugin.monitor.scan()
+        except MiHomeAuthError:
+            raise
+        except Exception as exc:
+            raise WebAPIError("设备检查未完成，请检查登录或网络。", 502) from exc
+        return _sensitive_json_response({"ok": True, **report})
 
     async def get_status(self):
         state = self._data_manager.load_state()
