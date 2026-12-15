@@ -12,7 +12,7 @@ import shlex
 import types
 import unittest
 from datetime import datetime
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, AsyncMock, patch
 
 from test_control_tools import (
     ROOT, _Event, _Plugin, client_module, control_module, profiles,
@@ -154,13 +154,80 @@ class PlugIntegrationTests(unittest.IsolatedAsyncioTestCase):
             with self.subTest(command=command):
                 event = types.SimpleNamespace(
                     message_str=f"/米家控制 书房插座 {command}",
-                    plain_result=lambda value: value,
+                    plain_result=str, is_admin=lambda: True,
                 )
-                messages = [message async for message in plugin.control_mihome_device(event)]
-                self.assertIn("成功", messages[-1])
+                with patch.object(asyncio, "sleep", new_callable=AsyncMock):
+                    messages = [message async for message in plugin.control_mihome_device(event)]
+                if value:
+                    self.assertIn("成功", messages[-1])
+                    self.assertIn("回读状态与目标一致", messages[-1])
+                else:
+                    # The fixture still reports the relay as on after the off request.
+                    self.assertIn("不一致", messages[-1])
+                    self.assertNotIn("成功", messages[-1])
+                plugin.client.api.get_devices_prop.assert_called_with([
+                    {"did": "test-plug", "siid": 2, "piid": 1},
+                ])
                 plugin.client.api.set_devices_prop.assert_called_with({
                     "did": "test-plug", "siid": 2, "piid": 1, "value": value,
                 })
+
+        self.assertEqual(plugin.client.api.set_devices_prop.call_count, 2)
+        self.assertEqual(plugin.client.api.get_devices_prop.call_count, 3)
+        self.assertEqual(plugin.client.activity.records[0]["readback"], "different")
+
+    async def test_alias_rebound_after_progress_never_writes(self):
+        plugin = self.build_plugin()
+        event = types.SimpleNamespace(
+            message_str="/米家控制 书房插座 开", plain_result=str, is_admin=lambda: True,
+        )
+        responses = plugin.control_mihome_device(event)
+        await anext(responses)
+        plugin.config["device_map"] = {"书房插座": "other"}
+        self.assertIn("未下发", await anext(responses))
+        plugin.client.api.set_devices_prop.assert_not_called()
+        await responses.aclose()
+
+    async def test_manual_property_unknown_dispatch_read_once_and_keep_receipt(self):
+        plugin = self.build_plugin()
+        plugin.client.api.set_devices_prop.side_effect = client_module.RequestException("timeout")
+        event = types.SimpleNamespace(
+            message_str="/米家控制 书房插座 on true", plain_result=str, is_admin=lambda: True,
+        )
+        messages = [message async for message in plugin.control_mihome_device(event)]
+        self.assertIn("回执未知", messages[-1])
+        self.assertIn("目标一致", messages[-1])
+        self.assertNotIn("成功", messages[-1])
+        plugin.client.api.set_devices_prop.assert_called_once()
+        plugin.client.api.get_devices_prop.assert_called_once()
+        receipt = plugin.client.activity.records[0]
+        self.assertEqual((receipt["status"], receipt["readback"]), ("unknown", "matched"))
+
+    async def test_manual_property_read_does_not_follow_rebinding(self):
+        plugin = self.build_plugin()
+        def rebind(_method):
+            plugin.config["device_map"] = {"书房插座": "other"}
+            return {"code": 0}
+        plugin.client.api.set_devices_prop.side_effect = rebind
+        event = types.SimpleNamespace(
+            message_str="/米家控制 书房插座 开", plain_result=str, is_admin=lambda: True,
+        )
+        messages = [message async for message in plugin.control_mihome_device(event)]
+        self.assertIn("无法核实", messages[-1])
+        plugin.client.api.set_devices_prop.assert_called_once()
+        plugin.client.api.get_devices_prop.assert_not_called()
+
+    async def test_read_error_does_not_report_chat_success(self):
+        plugin = self.build_plugin()
+        plugin.client.api.get_devices_prop.side_effect = ValueError("private details")
+        event = types.SimpleNamespace(
+            message_str="/米家控制 书房插座 开", plain_result=str, is_admin=lambda: True,
+        )
+        messages = [message async for message in plugin.control_mihome_device(event)]
+        self.assertIn("无法核实", messages[-1])
+        self.assertNotIn("成功", messages[-1])
+        self.assertNotIn("private", messages[-1])
+        plugin.client.api.set_devices_prop.assert_called_once()
 
     async def test_toggle_uses_spec_action(self):
         client = self.build_client()

@@ -49,6 +49,7 @@ except (ImportError, OSError) as exc:
         ) from exc
     raise
 
+from .property_review import review_states
 from .activity import Activity, health_fields, health_result
 from ._upstream_logs import call_private
 from ._auth_storage import is_link_or_reparse_point, save_auth_data
@@ -2410,7 +2411,7 @@ class MiHomeClient:
 
     async def verify_property_states(
         self, did: str, properties: list[tuple[str, Any, PreparedProperty | None]],
-        *, expected_model: str, authorization_guard=None,
+        *, expected_model: str | None, authorization_guard=None,
     ) -> list[str]:
         """Read the final state of a batch without retrying writes or disclosing values."""
         results = ["unavailable"] * len(properties)
@@ -2461,6 +2462,32 @@ class MiHomeClient:
         *, expected_model: str | None = None, authorization_guard=None,
         prepared: PreparedProperty | None = None,
     ) -> ControlOutcome:
+        outcome, _, _ = await self._write_property(
+            did, prop, value, device_name, expected_model=expected_model,
+            authorization_guard=authorization_guard, prepared=prepared,
+        )
+        return outcome
+
+    async def set_property_reviewed(
+        self, did: str, prop: str | None, value: Any, device_name: str, *,
+        expected_model: str | None, authorization_guard: Callable[[], bool],
+    ) -> tuple[ControlOutcome, str]:
+        """Chat controls resolve primary power once, then check that exact target."""
+        outcome, resolved, plan = await self._write_property(
+            did, prop, value, device_name, expected_model=expected_model,
+            authorization_guard=authorization_guard, prepared=None, review_unknown=True,
+        )
+        [state] = await review_states(
+            self, did, [(resolved, value, plan)], expected_model=expected_model,
+            authorized=authorization_guard,
+        )
+        return outcome, state
+
+    async def _write_property(
+        self, did: str, prop: str | None, value: Any, device_name: str, *,
+        expected_model: str | None, authorization_guard, prepared: PreparedProperty | None,
+        review_unknown: bool = False,
+    ) -> tuple[ControlOutcome, str, PreparedProperty]:
         """Write a verified property, or resolve the main power property inside the API lock."""
         self._check_idle()
         self._check_api()
@@ -2491,11 +2518,20 @@ class MiHomeClient:
                 )
                 if authorization_guard is not None and not authorization_guard():
                     raise MiHomeControlError("control_permission_changed")
-                outcome, _ = await self._send_control(
-                    self.api.set_devices_prop, method, device_name or did, f"属性 · {prop}",
-                    receipt=prepared.receipt if prepared is not None else None,
+                plan = prepared or PreparedProperty(
+                    self.api, getattr(self, "_login_generation", 0),
+                    getattr(device, "_miot_spec_metadata", None), dict(method),
                 )
-                return outcome
+                try:
+                    outcome, _ = await self._send_control(
+                        self.api.set_devices_prop, method, device_name or did, f"属性 · {prop}",
+                        receipt=plan.receipt,
+                    )
+                except MiHomeControlError as exc:
+                    if not review_unknown or str(exc) != "operation_outcome_unknown":
+                        raise
+                    outcome = ControlOutcome.UNKNOWN
+                return outcome, prop, plan
         except Exception as e:
             self._handle_control_exception(e, device_name or did)
 

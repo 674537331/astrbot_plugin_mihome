@@ -1056,6 +1056,13 @@ class MiHomeControlPlugin(Star):
         binding = catalog.binding(alias)
         did, model = binding.device.did, binding.device.model
         category = binding.effective_category
+        session = self.client.api
+
+        def still_allowed() -> bool:
+            current = self._device_catalog()
+            return (self._event_is_admin(event) and session is self.client.api
+                    and current.device_map.get(alias) == did and current.binding(alias) == binding)
+
         full_command_norm = self._normalize_action_token(" ".join(remaining_parts))
         if model == CAMERA_HLS_MODEL and full_command_norm in CAMERA_HLS_COMMANDS:
             yield event.plain_result(CAMERA_HLS_MANAGEMENT_HINT)
@@ -1115,13 +1122,10 @@ class MiHomeControlPlugin(Star):
                 return
             operation = "动作"
             progress = f"执行动作 [{matched_action}]"
-            handler = self.client.run_action
-            args = (did, matched_action, alias)
         elif is_power:
             operation = "开关"
             progress = "下发开关指令"
-            handler = self.client.control_power
-            args = (did, self.action_alias[token_lower], alias)
+            prop, value = None, self.action_alias[token_lower]
         elif is_single:
             problem = "缺少属性值" if known_property else f"不支持的动作或属性不完整: {token}"
             yield event.plain_result(f"❌ {problem}。\n💡 提示: 发送 /米家帮助 {alias} 查看控制指令。")
@@ -1140,13 +1144,24 @@ class MiHomeControlPlugin(Star):
             value = self._parse_value(value_aliases.get(raw_value.lower(), raw_value))
             operation = "属性"
             progress = f"下发属性 [{prop}]={value}"
-            handler = self.client.set_property
-            args = (did, prop, value, alias)
 
         yield event.plain_result(f"⏳ 正在向【{alias}】{progress}...")
         try:
-            outcome = await handler(*args)
-            yield event.plain_result(self._format_control_outcome(outcome, operation))
+            if not still_allowed():
+                raise MiHomeControlError("control_permission_changed")
+            if matched_action:
+                outcome = await self.client.run_action(
+                    did, matched_action, alias, expected_model=model or None,
+                    authorization_guard=still_allowed,
+                )
+                reply = self._format_control_outcome(outcome, operation)
+            else:
+                outcome, state = await self.client.set_property_reviewed(
+                    did, prop, value, alias, expected_model=model or None,
+                    authorization_guard=still_allowed,
+                )
+                reply = self._format_property_review(outcome, state, operation)
+            yield event.plain_result(reply)
         except MiHomeAuthError:
             yield event.plain_result("❌ 鉴权失效，请重新登录。")
         except MiHomeControlError as e:
@@ -1155,6 +1170,8 @@ class MiHomeControlPlugin(Star):
                 yield event.plain_result("❌ 云端找不到设备或权限受限。")
             elif err in {"cloud_no_response", "operation_outcome_unknown"}:
                 yield event.plain_result("⚠️ 控制结果未知，请先核对设备状态。")
+            elif err in {"control_permission_changed", "device_model_changed", "control_target_changed"}:
+                yield event.plain_result("⚠️ 权限、登录账号或设备绑定有变，未下发指令。")
             elif err == "power_property_unavailable":
                 yield event.plain_result(
                     "❌ 无法确认唯一的主电源，未下发开关指令。"
@@ -1175,6 +1192,21 @@ class MiHomeControlPlugin(Star):
             yield event.plain_result("❌ API 或网络异常，请稍后重试。")
         except Exception:
             yield event.plain_result("❌ 内部错误。")
+
+    @staticmethod
+    def _format_property_review(outcome: ControlOutcome, state: str, operation: str) -> str:
+        status = {
+            ControlOutcome.CONFIRMED: "云端确认下发",
+            ControlOutcome.ACCEPTED: "网关已接收",
+            ControlOutcome.UNKNOWN: "云端回执未知",
+        }[outcome]
+        if state == "matched":
+            if outcome is ControlOutcome.CONFIRMED:
+                return f"✅ 云端确认{operation}指令下发成功，回读状态与目标一致。"
+            return f"ℹ️ {status}，当前读到的{operation}状态与目标一致。"
+        if state == "different":
+            return f"⚠️ {status}，两次回读的{operation}状态仍与目标不一致，请检查设备。"
+        return f"⚠️ {status}，暂时无法核实{operation}状态，请检查设备。"
 
     @staticmethod
     def _format_control_outcome(outcome: ControlOutcome, operation: str) -> str:

@@ -74,6 +74,7 @@ python -m pip install -r requirements.txt
 
 **使用说明**：
 
+* `/米家控制` 的开关与属性指令会回读实际写入的属性，首次不一致时在 0.8 秒后再读一次。不会重复下发。若读数仍不一致或无法读取，回复会明确提示。没有可回读目标的动作、场景及播报只报告回执。
 * 存在多个同名场景时，插件会拒绝模糊执行并要求改用唯一 `scene_id` 或在米家 APP 中重命名。
 * 休眠类设备（如体脂秤）建议唤醒后再读取状态；多设备联动优先使用米家手动场景。
 * 若安装了 [astrbot_plugin_help](https://github.com/Kylerupinski/astrbot_plugin_help)，公开的 `/米家帮助` 会自动显示在 `/helps`；如需展开本插件的管理员命令，请在其配置中开启 `show_all_cmds`。

@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from astrbot.api import logger
 
+from .property_review import review_states
 from .device_catalog import DeviceBinding, DeviceCatalog, find_aliases
 from .device_profiles import (
     get_device_action_map,
@@ -716,32 +717,12 @@ class MiHomeControlTools:
         )
 
     async def _review_writes(self, device, pending, authorized):
-        """Retry only mismatched reads once, never replay a physical operation."""
-        async def read(rows):
-            if authorized():
-                try:
-                    states = await self.plugin.client.verify_property_states(
-                        device["did"], [target for _, target in rows],
-                        expected_model=device["model"], authorization_guard=authorized,
-                    )
-                    if (authorized() and isinstance(states, list) and len(states) == len(rows)
-                            and all(x in ("matched", "different", "unavailable") for x in states)):
-                        return states
-                except Exception as exc:
-                    logger.debug("[MiHome] 状态复核未完成：%s", type(exc).__name__)
-            return ["unavailable"] * len(rows)
-
-        states = await read(pending)
-        retry = [i for i, state in enumerate(states) if state == "different"]
-        if retry and authorized():
-            await asyncio.sleep(0.8)
-            for i, state in zip(retry, await read([pending[i] for i in retry])):
-                states[i] = state
-        for (result, target), state in zip(pending, states):
+        states = await review_states(
+            self.plugin.client, device["did"], [target for _, target in pending],
+            expected_model=device["model"], authorized=authorized,
+        )
+        for (result, _), state in zip(pending, states):
             result["readback"] = state
-            receipt = getattr(target[2], "receipt", None)
-            if isinstance(receipt, dict):
-                receipt["readback"] = state
             if state != "matched":
                 result["status"] = "unconfirmed"
                 result["reason"] = ("当前状态仍与目标不一致，请核对设备。"
