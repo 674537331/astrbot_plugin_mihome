@@ -528,7 +528,7 @@ class MiHomeControlPlugin(Star):
         """管理员批量读取已配置米家设备的实时状态，不能用于执行控制。
         Args:
             query(string): 房间、类别、全部，或逗号分隔的多个精确别名
-            page(integer): 从 1 开始的页码，每页最多 8 台
+            page(number): 从 1 开始的页码，每页最多 8 台
         """
         return await batch_status(self, event, query, page, tool=True)
 
@@ -750,6 +750,7 @@ class MiHomeControlPlugin(Star):
         if not alias:
             yield event.plain_result(
                 "❌ 找不到对应的设备别名。\n"
+                + candidates(catalog, content) + "\n"
                 "⚠️ 为了保障安全，未配置别名的设备不支持查看详情。\n"
                 "💡 请先通过 /刷新米家 获取 DID，并在 WebUI 插件设置中为其绑定一个好记的别名。"
             )
@@ -1043,7 +1044,8 @@ class MiHomeControlPlugin(Star):
         if not alias:
             yield event.plain_result(
                 "❌ 找不到对应的设备别名。\n"
-                "💡 请先通过 /刷新米家 获取 DID，并在 WebUI 中为其绑定别名。"
+                + candidates(catalog, parts[0] if parts else content) + "\n"
+                "未执行控制。请使用精确别名，或先在米家管理中绑定设备。"
             )
             return
 

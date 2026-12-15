@@ -48,6 +48,13 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.cloud.verify_property_states.await_args.args[1]), 1)
         self.assertEqual(self.cloud.set_property.await_count, 2)
 
+    async def test_uncertain_write_is_checked_but_never_resent(self):
+        self.cloud.set_property.side_effect = client.MiHomeControlError("operation_outcome_unknown")
+        output = json.loads(await self.run_batch())
+        self.assertEqual(output["summary"]["matched"], 1)
+        self.assertEqual(output["summary"]["unconfirmed"], 1)
+        self.cloud.set_property.assert_awaited_once()
+
     async def test_delayed_state_converges(self):
         self.cloud.verify_property_states.side_effect = [["different"], ["matched"]]
         with patch.object(asyncio, "sleep", new_callable=AsyncMock):

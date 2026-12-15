@@ -234,11 +234,17 @@ async def exercise_runtime(scratch):
     assert speaker.prop_list["mute"].method == {"siid": 2, "piid": 2}
     assert speaker.prop_list["microphone-mute"].method == {"siid": 4, "piid": 1}
 
+    assert "测试播报" not in json.dumps(list(client.activity.records), ensure_ascii=False)
+    assert client.activity.records[0]["operation"] == "文本播报"
+    assert set(await client.read_presence({"101", "speaker"})) == {"101", "speaker"}
+    assert (await client.read_health("101"))["checked"] >= 0
+    assert "101" in client.activity.baselines
     energy = await client.get_cloud_energy_history("energy", 30)
     assert energy["points"][0]["value"] == 3.2
     assert requests[-1][0] == "/v2/user/statistics"
     assert requests[-1][1]["key"] == "7.1"
     await client.terminate()
+    assert not client.activity.records and not client.activity.baselines
 
 
 async def exercise_device_catalog(main, plugin):

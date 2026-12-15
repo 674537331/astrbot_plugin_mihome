@@ -671,6 +671,8 @@ class MiHomeControlTools:
                             failure["status"] = "not_sent"
                         elif code == "operation_outcome_unknown":
                             failure.update(status="unconfirmed", cloud_status=ControlOutcome.UNKNOWN)
+                            if verify_state:
+                                pending_readbacks.append((failure, (item["property"], item["value"], plan)))
                         results.append(failure)
                         if blocked or code == "operation_outcome_unknown" or isinstance(
                             exc, (MiHomeAuthError, MiHomeCredentialStorageError),
