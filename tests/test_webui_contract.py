@@ -235,6 +235,8 @@ class WebAPIBehaviorTests(unittest.TestCase):
         self.assertEqual(
             route_methods,
             {
+                ("activity", "GET"),
+                ("activity/check", "POST"),
                 ("status", "GET"),
                 ("auth/start", "POST"),
                 ("auth/status", "GET"),
@@ -1516,6 +1518,12 @@ class WebUIStaticContractTests(unittest.TestCase):
                     and isinstance(node.value.func, ast.Name)
                     and node.value.func.id == "silence_mijiaapi_logs"
                 ]
+                if name == "mihome_client.py":
+                    self.assertEqual(guards, [], "宿主进程不允许永久替换 SDK 日志")
+                    source = ast.unparse(tree)
+                    self.assertIn("call_private(mijiaAPI,", source)
+                    self.assertIn("asyncio.to_thread(call_private, func,", source)
+                    continue
                 self.assertEqual(len(guards), 1)
                 first_function = next(
                     index for index, node in enumerate(tree.body)

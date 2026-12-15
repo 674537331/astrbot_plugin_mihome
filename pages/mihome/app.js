@@ -19,6 +19,8 @@
  * POST diagnostics/check
  */
 const ENDPOINTS = Object.freeze({
+  activity: "activity",
+  activityCheck: "activity/check",
   status: "status",
   authStart: "auth/start",
   authStatus: "auth/status",
@@ -65,6 +67,7 @@ const VIEW_META = Object.freeze({
   overview: ["概览", "查看账号、同步与运行健康状态"],
   devices: ["设备管理", "同步设备并配置聊天中使用的别名与类别"],
   scenes: ["场景与 Tool", "管理场景缓存与大模型 Tool 权限"],
+  activity: ["设备动态", "查看异常、能力变化和控制记录"],
   diagnostics: ["诊断", "检查账号、网络、缓存与配置健康状态"],
 });
 
@@ -100,6 +103,9 @@ const state = {
   originalTools: "",
   toolRevision: "",
   diagnostics: {},
+  activityRequestId: 0,
+  scanPending: false,
+  records: [],
   dataGeneration: 0,
   configGeneration: 0,
   deviceRequestId: 0,
@@ -330,6 +336,8 @@ async function loadView(view, force) {
     const toolsDirty = state.loaded.tools && serializedTools() !== state.originalTools;
     if (force || !state.loaded.tools || !toolsDirty) tasks.push(loadTools());
     await awaitAll(tasks);
+  } else if (view === "activity") {
+    await loadActivity();
   } else if (view === "diagnostics" && (force || !state.loaded.diagnostics)) {
     await loadDiagnostics(false);
   }
@@ -679,6 +687,7 @@ async function pollAuthStatus() {
       return;
     }
     if (isLoggedIn(auth) && !running) {
+      resetActivity();
       clearAuthPoll();
       $("#auth-panel").hidden = true;
       showToast("米家账号登录成功", "现在可以同步设备与场景");
@@ -739,6 +748,7 @@ async function logout() {
     $("#auth-qr-placeholder").hidden = false;
     $("#auth-panel").hidden = true;
     state.dataGeneration += 1;
+    resetActivity();
     state.configGeneration += 1;
     state.deviceRequestId += 1;
     state.toolRequestId += 1;
@@ -2274,6 +2284,87 @@ function normalizeDiagnostics(payload) {
   };
 }
 
+function asArray(value) { return Array.isArray(value) ? value : []; }
+
+function activityList(selector, items, empty) {
+  const root = $(selector);
+  root.replaceChildren();
+  if (!items.length) root.append(createElement("li", "activity-empty", empty));
+  for (const [label, detail, meta, attention] of items) {
+    const row = createElement("li", attention ? "needs-attention" : "");
+    row.append(createElement("strong", "", redact(label)), createElement("span", "", redact(detail)),
+      createElement("small", "", meta));
+    root.append(row);
+  }
+}
+
+function renderRecords() {
+  const filter = $("#activity-filter").value;
+  const status = { cloud_confirmed: "云端确认", gateway_accepted: "网关接收", unknown: "结果未知", failed: "失败" };
+  const readback = { matched: "回读一致", different: "回读不一致", unavailable: "无法核实" };
+  const rows = [];
+  for (const item of state.records) {
+    const attention = item.status !== "cloud_confirmed" || ["different", "unavailable"].includes(item.readback);
+    if ((filter === "attention" && !attention) || (filter === "matched" && item.readback !== "matched")) continue;
+    const result = [status[item.status] || "未知", readback[item.readback]].filter(Boolean).join(" · ");
+    rows.push([item.device, item.operation + " · " + result, item.time + " · " + item.duration_ms + " ms", attention]);
+  }
+  activityList("#activity-records", rows, "暂无符合筛选条件的记录");
+}
+
+function renderActivity(data) {
+  const devices = asArray(data.devices);
+  const alerts = devices.filter((row) => asArray(row.issues).length);
+  setText("#activity-subscription", data.enabled ? "管理员私聊提醒已开启" : "管理员私聊提醒未开启");
+  const summary = data.checked_at
+    ? data.checked_at + " · 检查 " + devices.length + "/" + data.total + " 台 · " + alerts.length + " 台异常"
+    : "尚未巡检。点击「检查设备」开始只读检查。";
+  setText("#activity-summary", [data.error, summary].filter(Boolean).join(" · "));
+  const ordered = [...alerts, ...devices.filter((row) => !asArray(row.issues).length)];
+  activityList("#activity-devices", ordered.map((row) => {
+    const online = row.online === true ? "在线" : row.online === false ? "" : "在线状态未知";
+    return [row.device, [online, ...asArray(row.issues), row.note].filter(Boolean).join(" · "),
+      row.sample || "", asArray(row.issues).length > 0];
+  }), "请先配置设备别名");
+  activityList("#activity-changes", asArray(data.changes).map((row) =>
+    [row.device, row.detail, row.time, false]), "尚未观察到规格变化");
+  state.records = asArray(data.records);
+  renderRecords();
+}
+
+async function loadActivity(scan = false) {
+  const generation = state.dataGeneration;
+  const button = $("#scan-home");
+  if (state.scanPending) return;
+  const id = ++state.activityRequestId;
+  if (scan) {
+    state.scanPending = true;
+    setButtonLoading(button, true);
+    setText("#activity-summary", "正在读取在线状态和设备指标…");
+  }
+  try {
+    const data = scan ? await apiPost(ENDPOINTS.activityCheck, {}) : await apiGet(ENDPOINTS.activity);
+    if (generation === state.dataGeneration && id === state.activityRequestId) renderActivity(data);
+  } catch (error) {
+    if (generation === state.dataGeneration && id === state.activityRequestId) {
+      renderActivity({});
+      setText("#activity-summary", "加载失败 · " + getErrorMessage(error));
+    }
+  } finally {
+    if (scan && id === state.activityRequestId) {
+      state.scanPending = false;
+      setButtonLoading(button, false);
+    }
+  }
+}
+
+function resetActivity() {
+  state.activityRequestId += 1;
+  state.scanPending = false;
+  setButtonLoading($("#scan-home"), false);
+  renderActivity({});
+}
+
 async function loadDiagnostics(run = false) {
   const generation = state.dataGeneration;
   const payload = run
@@ -2398,6 +2489,8 @@ function closeDialog(result) {
 }
 
 function bindEvents() {
+  $("#scan-home").addEventListener("click", () => loadActivity(true));
+  $("#activity-filter").addEventListener("change", renderRecords);
   $$(".nav-item").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.view)));
   $$("[data-go-view]").forEach((button) => button.addEventListener("click", () => navigate(button.dataset.goView)));
   $("#hero-login").addEventListener("click", startLogin);

@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import asyncio
 import shlex
 import re
 from datetime import datetime
@@ -8,6 +9,8 @@ from astrbot.api.event import filter, AstrMessageEvent
 from astrbot.api.star import Context, Star, register
 from astrbot.api import logger, AstrBotConfig
 
+from .home_monitor import HomeMonitor, summarize
+from .home_query import batch_status, candidates
 from .data_manager import MiHomeDataManager
 from .device_catalog import DeviceBinding, DeviceCatalog
 from .speaker_policy import broadcast_failure, speaker_allowed, validate_broadcast
@@ -73,6 +76,10 @@ MIHOME_HELP_SECTIONS = (
     (
         "📡 查询与帮助",
         (
+            ("/米家异常", "汇总离线、低电量及设备故障"),
+            ("/米家提醒 [开启/关闭/状态]", "仅在管理员私聊中订阅提醒"),
+            ("/米家查找 [名称或类别]", "按房间、别名或云端名查找候选"),
+            ("/米家批量 [关键词或别名列表] [#页码]", "实时读取多台设备，别名用逗号分隔"),
             ("/米家详情 [设备别名]", "查看设备能力与实时状态"),
             ("/米家帮助 [设备别名]", "查看设备专属控制示例"),
         ),
@@ -124,7 +131,7 @@ CAMERA_HLS_COMMANDS = {
 CAMERA_HLS_MANAGEMENT_HINT = "请在米家管理 → 设备管理 → 状态中获取 HLS 地址或停止取流。"
 
 
-@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.3.0")
+@register(PLUGIN_NAME, "Ryan", "米家云端智能管家", "8.4.0")
 class MiHomeControlPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig = None):
         super().__init__(context)
@@ -132,7 +139,9 @@ class MiHomeControlPlugin(Star):
         self.config["scene_tool"] = scene_tool_settings(self.config)
         self.data_manager = MiHomeDataManager(PLUGIN_NAME)
         self.client = MiHomeClient(self.data_manager)
+        self.batch_lock = asyncio.Lock()
         self.control_tools = MiHomeControlTools(self)
+        self.monitor = HomeMonitor(self)
         self.web_api = MiHomeWebAPI(self)
         self.web_api.register_routes(context)
 
@@ -358,7 +367,7 @@ class MiHomeControlPlugin(Star):
         return None, "not_found"
 
     async def _render_readonly_status_by_alias(
-        self, alias: str, *, for_webui: bool = False, allow_dynamic: bool = False,
+        self, alias: str, *, for_webui: bool = False, allow_dynamic: bool = False, compact: bool = False,
     ) -> str:
         alias = str(alias or "").strip()
         if not alias:
@@ -398,9 +407,9 @@ class MiHomeControlPlugin(Star):
 
         if dynamic:
             props_data = await self.client.get_device_props(
-                did, raise_auth_errors=for_webui, dynamic_safe=True,
+                did, raise_auth_errors=for_webui or compact, dynamic_safe=True,
             )
-        elif for_webui:
+        elif for_webui or compact:
             props_data = await self.client.get_device_props(
                 did, readable_keys=readable_keys, raise_auth_errors=True,
             )
@@ -408,6 +417,8 @@ class MiHomeControlPlugin(Star):
             props_data = await self.client.get_device_props(did, readable_keys=readable_keys)
         error_msg = props_data.get("__error__")
         if error_msg:
+            if compact:
+                return "实时读取失败，请检查设备连接或登录状态"
             if for_webui:
                 raise WebAPIError(f"读取设备实时状态失败：{error_msg}", 502)
             return (
@@ -431,12 +442,17 @@ class MiHomeControlPlugin(Star):
                 friendly_name = display_map.get(k, k)
                 friendly_val = self._translate_readable_value(k, v, value_display_map)
                 translated_items.append((friendly_name, friendly_val))
+            if compact:
+                summary = "，".join(f"{k} {v}" for k, v in translated_items[:6])
+                return summary + (" 等，详见 /米家详情" if len(translated_items) > 6 else "")
             translated_items.sort(key=lambda x: x[0])
 
             for idx, (name, val) in enumerate(translated_items):
                 prefix = " └─ " if idx == len(translated_items) - 1 else " ├─ "
                 lines.append(f"{prefix}{name}: {val}")
         else:
+            if compact:
+                return "暂无可读取的实时数据"
             lines.append("当前状态：暂无可读取到的实时数据。")
 
         filtered_missing = [k for k in readable_keys_missing if dynamic or k in readable_keys]
@@ -449,6 +465,72 @@ class MiHomeControlPlugin(Star):
         lines.append("")
         lines.append("说明：本结果为实时读取，不使用缓存；且仅允许从已配置别名中检索设备。")
         return "\n".join(lines)
+
+    async def initialize(self):
+        self.monitor.start()
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("米家提醒")
+    async def manage_home_alerts(self, event: AstrMessageEvent):
+        """在管理员私聊中开启、关闭或查询当前账号的主动提醒。"""
+        action = re.sub(r"^/?米家提醒\s*", "", event.message_str.strip())
+        yield event.plain_result(await self.monitor.configure(event, action))
+
+    async def _home_report(self):
+        try:
+            return summarize(await self.monitor.scan())
+        except MiHomeAuthError as exc:
+            if str(exc) == "session_changed":
+                return "账号或设备映射已变更，请重新查询。"
+            return "请在管理页检查米家登录状态。"
+        except Exception as exc:
+            logger.debug("[MiHome] 异常检查未完成：%s", type(exc).__name__)
+            return "检查正在进行或云端暂不可用，请稍后重试。"
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("米家异常")
+    async def check_home(self, event: AstrMessageEvent):
+        """检查已配置设备的离线、低电量及故障情况。"""
+        yield event.plain_result(await self._home_report())
+
+    @filter.llm_tool(name="check_mihome_health")
+    async def check_mihome_health_tool(self, event: AstrMessageEvent) -> str:
+        """仅管理员可汇总米家离线、低电量及设备故障，不修改设备或订阅。"""
+        if not self._event_is_admin(event) or not self._readonly_tool_enabled():
+            return "异常查询仅限管理员，还需开启米家只读 Tool。"
+        report = await self._home_report()
+        if self._event_is_admin(event) and self._readonly_tool_enabled():
+            return report
+        return "查询权限已变更。"
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("米家查找")
+    async def search_mihome(self, event: AstrMessageEvent):
+        """按自然语言查找已配置的设备别名，不执行控制。"""
+        query = re.sub(r"^/?米家查找\s*", "", event.message_str.strip())
+        yield event.plain_result(candidates(self._device_catalog(), query))
+
+    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.command("米家批量")
+    async def read_device_group(self, event: AstrMessageEvent):
+        """按房间、类别、全部或逗号分隔的别名批量读取设备。"""
+        query = re.sub(r"^/?米家批量\s*", "", event.message_str.strip())
+        match = re.search(r"(?:^|\s)#([0-9]{1,6})$", query)
+        page = int(match[1]) if match else 1
+        yield event.plain_result(await batch_status(
+            self, event, query[:match.start()].strip() if match else query, page,
+        ))
+
+    @filter.llm_tool(name="read_mihome_batch_status")
+    async def read_mihome_batch_status_tool(
+        self, event: AstrMessageEvent, query: str, page: int = 1,
+    ) -> str:
+        """管理员批量读取已配置米家设备的实时状态，不能用于执行控制。
+        Args:
+            query(string): 房间、类别、全部，或逗号分隔的多个精确别名
+            page(integer): 从 1 开始的页码，每页最多 8 台
+        """
+        return await batch_status(self, event, query, page, tool=True)
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @filter.command("米家登录")
@@ -1169,14 +1251,16 @@ class MiHomeControlPlugin(Star):
         return await self._broadcast_by_alias(device_alias, text)
 
     @filter.llm_tool(name="list_configured_mihome_aliases")
-    async def list_configured_mihome_aliases_tool(self, event: AstrMessageEvent) -> str:
+    async def list_configured_mihome_aliases_tool(self, event: AstrMessageEvent, query: str = "") -> str:
         """
         列出当前插件中已配置的米家设备别名（只读工具）。
         使用限制：
         1. 仅返回 device_map 中已显式配置的设备别名，未配置别名不在返回范围内。
         2. 该工具只列出别名，设备控制与实时状态读取由其他工具负责。
         3. 当你需要确定某个设备的精确别名时，才应调用本工具。
-        4. 若用户只是普通聊天或寒暄，不应调用本工具。
+        4. 多个候选时需让用户确认精确别名，不可用搜索结果自动控制。
+        Args:
+            query(string): 可选的房间、名称或类别，例如客厅的灯
         """
         if not self._readonly_tool_enabled():
             return "米家设备只读 Tool 当前未启用。"
@@ -1185,6 +1269,8 @@ class MiHomeControlPlugin(Star):
         if not catalog.device_map:
             return "当前没有已配置的米家设备别名，请先在插件配置的 device_map 中添加别名。"
 
+        if query:
+            return candidates(catalog, query)
         lines = [f"当前已配置 {len(catalog.device_map)} 个米家设备别名："]
         for idx, alias in enumerate(sorted(catalog.device_map), 1):
             lines.append(self._format_alias_line(idx, catalog.binding(alias)))
@@ -1355,7 +1441,7 @@ class MiHomeControlPlugin(Star):
         Args:
             offset(number): 分页起点，默认 0
             limit(number): 每页数量，1–50，默认 50
-            query(string): 可选别名关键词
+            query(string): 可选房间、类别或别名关键词。匹配多个候选时必须请用户确认精确别名
         """
         return await self.control_tools.list_devices(event, offset=offset, limit=limit, query=query)
 
@@ -1380,7 +1466,7 @@ class MiHomeControlPlugin(Star):
         event: AstrMessageEvent,
         device_alias: str,
         operations: List[Dict[str, Any]],
-        verify_state: bool = False,
+        verify_state: bool = True,
     ) -> str:
         """
         顺序设置白名单内米家设备的一个或多个静态可写属性。
@@ -1389,11 +1475,11 @@ class MiHomeControlPlugin(Star):
         1. 仅在用户明确要求控制设备时调用。
         2. 单次最多 5 项，操作按顺序执行，已完成项保留结果。
         3. 只能使用 inspect_mihome_device 返回的 writable_properties。
-        4. 在工具返回明确成功前，不得向用户声称操作已经完成。
+        4. 仅 readback=matched 可描述状态已匹配；different 必须告知不一致，其余仅说明云端或网关回执。
         Args:
             device_alias(string): 管理员已加入控制白名单的精确设备别名
             operations(array[object]): 操作数组，每项格式为 {"prop": "属性", "value": "值"}
-            verify_state(boolean): 是否在批次结束时集中回读最终状态，默认 false
+            verify_state(boolean): 默认 true，回读设备状态；不同则延时复查一次，禁止重发控制
         """
         return await self.control_tools.control_device(
             event,
@@ -1430,5 +1516,8 @@ class MiHomeControlPlugin(Star):
         )
 
     async def terminate(self):
-        await self.web_api.terminate()
-        await self.client.terminate()
+        try:
+            await self.monitor.stop()
+            await self.web_api.terminate()
+        finally:
+            await self.client.terminate()

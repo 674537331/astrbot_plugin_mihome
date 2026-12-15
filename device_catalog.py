@@ -118,3 +118,34 @@ class DeviceCatalog:
 
     def configured_category(self, alias: str) -> str:
         return normalize_category(self.category_map.get(alias, CATEGORY_NONE))
+
+
+def _search_key(value: str) -> str:
+    """只用于发现候选。禁止把搜索结果作为控制授权或自动选中的写入目标。"""
+    import re
+    import unicodedata
+
+    text = unicodedata.normalize("NFKC", value).casefold()
+    text = re.sub(r"[\s的]+", "", text)
+    text = re.sub(r"^(?:请|帮我|查一下|看看|查询|家里|所有|全部)+", "", text)
+    text = re.sub(r"(?:当前状态|状态|怎么样|情况|类别|[？?。])+$", "", text)
+    return re.sub(r"(?:主灯|顶灯|吊灯|吸顶灯|灯具|电灯)", "灯", text)
+
+
+def find_aliases(catalog: DeviceCatalog, query: str, *, allowed=None) -> list[str]:
+    """Search mapped aliases, their cloud labels and categories within one permission scope."""
+    pool = catalog.device_map if allowed is None else allowed
+    if not query.strip() or query.strip() in ("全部", "所有"):
+        return list(pool)
+    key = _search_key(query)
+    hits = []
+    for alias in pool:
+        if query.strip().casefold() in alias.casefold():
+            hits.append(alias)
+        elif key and alias in catalog.device_map:
+            binding = catalog.binding(alias)
+            if any(key in _search_key(field) for field in (
+                alias, binding.device.name, binding.effective_category,
+            )):
+                hits.append(alias)
+    return hits

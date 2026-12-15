@@ -67,7 +67,7 @@ class UpstreamLogPrivacyTests(unittest.TestCase):
     def test_client_suppresses_real_auth_and_request_logs(self):
         process = self.run_isolated("""
             import base64
-            from _upstream_logs import silence_mijiaapi_logs
+            from _upstream_logs import private_sdk_logs
 
             astrbot = types.ModuleType("astrbot")
             astrbot_api = types.ModuleType("astrbot.api")
@@ -87,7 +87,8 @@ class UpstreamLogPrivacyTests(unittest.TestCase):
             client = importlib.import_module(package.__name__ + ".mihome_client")
             assert client.logger is astrbot_api.logger
             assert "mijiaAPI.mcp_server" not in sys.modules
-            with tempfile.TemporaryDirectory() as directory:
+            originals = [m.logger for m in (apis, devices, upstream_logs)]
+            with private_sdk_logs(), tempfile.TemporaryDirectory() as directory:
                 auth_path = Path(directory) / "auth.json"
                 api = client.mijiaAPI(str(auth_path))
                 api.auth_data = {
@@ -104,14 +105,53 @@ class UpstreamLogPrivacyTests(unittest.TestCase):
                 assert api._request("/test", {"value": secret},
                                     refresh_token=False) == {"value": secret}
 
-            devices.logger.warning("control value: %s", secret)
-            upstream_logs.logger.error("auth: %s", secret)
-            silence_mijiaapi_logs()
+                devices.logger.warning("control value: %s", secret)
+                upstream_logs.logger.error("auth: %s", secret)
+            assert [m.logger for m in (apis, devices, upstream_logs)] == originals
             assert unrelated.logger is original_logger
             assert (sys.stdout, sys.stderr) == original_streams
         """)
         self.assertEqual(process.returncode, 0, process.stderr)
         self.assertEqual(process.stdout + process.stderr, "")
+
+    def test_concurrent_clients_restore_loggers_and_forward_other_threads(self):
+        process = self.run_isolated("""
+            import threading
+            from concurrent.futures import ThreadPoolExecutor
+            from unittest.mock import Mock
+            from _upstream_logs import call_private, private_sdk_logs
+            originals = []
+            for module in (apis, devices, upstream_logs):
+                module.logger = Mock()
+                originals.append(module.logger)
+
+            ready = threading.Barrier(3, timeout=3)
+            release = threading.Event()
+            def request():
+                with private_sdk_logs():
+                    ready.wait()
+                    apis.logger.debug(secret)
+                    devices.logger.warning(secret)
+                    assert release.wait(4)
+                apis.logger.warning(secret)
+                raise ValueError("test")
+            with ThreadPoolExecutor(2) as pool:
+                pending = [pool.submit(call_private, request) for _ in range(2)]
+                ready.wait()
+                apis.logger.info("other plugin")
+                release.set()
+                for future in pending:
+                    assert isinstance(future.exception(), ValueError)
+            assert [m.logger for m in (apis, devices, upstream_logs)] == originals
+            originals[0].info.assert_called_once_with("other plugin")
+            originals[0].debug.assert_not_called()
+            originals[0].warning.assert_not_called()
+            originals[1].warning.assert_not_called()
+            with private_sdk_logs():
+                apis.logger = replacement = Mock()
+            assert apis.logger is replacement
+        """)
+        self.assertEqual(process.returncode, 0, process.stderr)
 
     def run_worker(self, fail=False):
         return self.run_isolated("""
